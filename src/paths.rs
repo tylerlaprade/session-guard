@@ -131,12 +131,12 @@ mod tests {
     #[test]
     fn each_configuration_folder_keeps_its_own_machine_state() {
         let temp = Path::new("/var/folders/xy/T");
-        let live = state_dir_for(temp, Path::new("/Users/tyler/.config/session-guard"));
+        let live = state_dir_for(temp, Path::new("/Users/alex/.config/session-guard"));
         let test = state_dir_for(temp, Path::new("/tmp/fixture/.config/session-guard"));
         assert_ne!(live, test);
         assert_eq!(
             live,
-            temp.join("session-guard-Users-tyler--config-session-guard")
+            temp.join("session-guard-Users-alex--config-session-guard")
         );
         assert_eq!(live.parent(), Some(temp));
     }

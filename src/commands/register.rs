@@ -618,27 +618,24 @@ mod tests {
 
     #[test]
     fn internal_directory_matches_tool_home_and_descendants() {
-        let home = Path::new("/Users/tyler/.codex");
+        let home = Path::new("/Users/alex/.codex");
+        assert!(is_internal_directory(Path::new("/Users/alex/.codex"), home));
         assert!(is_internal_directory(
-            Path::new("/Users/tyler/.codex"),
-            home
-        ));
-        assert!(is_internal_directory(
-            Path::new("/Users/tyler/.codex/memories"),
+            Path::new("/Users/alex/.codex/memories"),
             home
         ));
     }
 
     #[test]
     fn project_directory_is_not_internal() {
-        let home = Path::new("/Users/tyler/.codex");
+        let home = Path::new("/Users/alex/.codex");
         assert!(!is_internal_directory(
-            Path::new("/Users/tyler/Code/go2rust"),
+            Path::new("/Users/alex/Code/go2rust"),
             home
         ));
         // A sibling that merely shares a prefix string must not match.
         assert!(!is_internal_directory(
-            Path::new("/Users/tyler/.codex-backup"),
+            Path::new("/Users/alex/.codex-backup"),
             home
         ));
     }

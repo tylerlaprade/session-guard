@@ -409,7 +409,7 @@ mod tests {
     #[test]
     fn selects_detached_remote_control_child() {
         let process = proc(&format!(
-            "/Users/tyler/.local/share/claude/versions/2.1.159 --session-id {SESSION_ID} --fork-session --resume /Users/tyler/.claude/projects/-Users-tyler-Code-flint/ad7acbf1-a306-4467-8b35-4bed04670d21.jsonl --allow-dangerously-skip-permissions --model opus --permission-mode auto"
+            "/Users/alex/.local/share/claude/versions/2.1.159 --session-id {SESSION_ID} --fork-session --resume /Users/alex/.claude/projects/-Users-alex-Code-flint/ad7acbf1-a306-4467-8b35-4bed04670d21.jsonl --allow-dangerously-skip-permissions --model opus --permission-mode auto"
         ));
 
         assert_eq!(
@@ -421,7 +421,7 @@ mod tests {
     #[test]
     fn rejects_bg_pty_host_wrapper() {
         let process = proc(&format!(
-            "/Users/tyler/.local/share/claude/versions/2.1.159 --bg-pty-host /tmp/cc-daemon-501/pty/1.sock 143 43 -- /Users/tyler/.local/share/claude/versions/2.1.159 --session-id {SESSION_ID} --fork-session --resume /Users/tyler/.claude/projects/-Users-tyler-Code-flint/ad7acbf1-a306-4467-8b35-4bed04670d21.jsonl --model opus"
+            "/Users/alex/.local/share/claude/versions/2.1.159 --bg-pty-host /tmp/cc-daemon-501/pty/1.sock 143 43 -- /Users/alex/.local/share/claude/versions/2.1.159 --session-id {SESSION_ID} --fork-session --resume /Users/alex/.claude/projects/-Users-alex-Code-flint/ad7acbf1-a306-4467-8b35-4bed04670d21.jsonl --model opus"
         ));
 
         assert_eq!(claude_session_id_from_process(&process), None);
@@ -430,7 +430,7 @@ mod tests {
     #[test]
     fn rejects_bg_spare() {
         let process = proc(&format!(
-            "/Users/tyler/.local/share/claude/versions/2.1.159 --bg-spare --session-id {SESSION_ID}"
+            "/Users/alex/.local/share/claude/versions/2.1.159 --bg-spare --session-id {SESSION_ID}"
         ));
 
         assert_eq!(claude_session_id_from_process(&process), None);
@@ -439,7 +439,7 @@ mod tests {
     #[test]
     fn rejects_daemon_run() {
         let process = proc(&format!(
-            "/Users/tyler/.local/bin/claude daemon run --session-id {SESSION_ID}"
+            "/Users/alex/.local/bin/claude daemon run --session-id {SESSION_ID}"
         ));
 
         assert_eq!(claude_session_id_from_process(&process), None);
