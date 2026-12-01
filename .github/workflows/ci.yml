@@ -6,8 +6,8 @@ on:
 
 jobs:
   test:
-    name: macos-latest
-    runs-on: macos-latest
+    name: macos-26-intel
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v5
       - run: brew install shellcheck
