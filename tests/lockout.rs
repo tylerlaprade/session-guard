@@ -67,37 +67,9 @@ while :; do
 done
 "#;
 
-// Stands in for `alacritty`: with no arguments it launches the terminal, which
-// takes a moment to start, and `alacritty --working-directory DIR -e sh -lc
-// COMMAND` opens a window. While `late-open` names a delay, the next window
-// opens that many seconds late and the open reports failure, as a Ghostty
-// script that timed out while Ghostty still added its tab.
-const OPEN_WINDOW: &str = r#"#!/usr/bin/env python3
-import os, pathlib, subprocess, sys, time
-home = pathlib.Path(os.environ["HOME"])
-if len(sys.argv) == 1:
-    with open(home / "launches", "a") as launches:
-        launches.write(f"{os.getpid()}\n")
-    (home / "terminal.pid").write_text(str(os.getpid()))
-    time.sleep(2)
-    os.execv(os.environ["STAND_IN"], [os.environ["STAND_IN"]])
-with open(home / "windows", "a") as windows:
-    windows.write("opened\n")
-command = sys.argv[4:]
-late = home / "late-open"
-delay = late.read_text().strip() if late.exists() else None
-if delay is not None:
-    late.unlink()
-    command = ["sh", "-c", f'sleep {delay}; : > "$HOME/late-started"; "$@"', "sh", *command]
-child = subprocess.Popen(command, cwd=sys.argv[2], stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
-if delay is not None:
-    with open(home / "background.pids", "a") as pids:
-        pids.write(f"{child.pid}\n")
-    sys.exit(1)
-(home / "launcher.pid").write_text(str(child.pid))
-"#;
+// Stands in for `alacritty`. A link or copy named `alacritty` would read as the
+// running terminal before the stand-in starts it, so a script runs it instead.
+const ALACRITTY: &str = "#!/bin/sh\nexec \"$ALACRITTY_STAND_IN\" \"$@\"\n";
 
 // Stands in for `claude`. `--bg --resume ID` starts a background session and
 // registers it the way Claude's hooks do; anything else, such as `attach ID`,
@@ -275,7 +247,7 @@ impl Fixture {
         fs::create_dir(&bin).unwrap();
         for (name, contents) in [
             ("log", log),
-            ("alacritty", OPEN_WINDOW),
+            ("alacritty", ALACRITTY),
             ("claude", CLAUDE),
             ("codex", "#!/bin/sh\nexec sleep 30\n"),
         ] {
@@ -336,6 +308,7 @@ impl Fixture {
             .env("TEST_BINARY", env!("CARGO_BIN_EXE_session-guard"))
             .env("TERMINAL_PID", self.terminal_pid().to_string())
             .env("STAND_IN", stand_in_terminal_path())
+            .env("ALACRITTY_STAND_IN", common::example("alacritty_command"))
             .env("SESSION_GUARD_LOCKOUT_AGENT", AGENT)
             .env("SESSION_GUARD_SCREEN_NOTICES", &self.screen.notices)
             .env(
@@ -688,16 +661,17 @@ fn behind_a_locked_screen_claude_resumes_in_the_background_and_gets_its_tab_on_u
     fixture.stop_daemon();
 }
 
-/// A tab whose open reported failure but which opened anyway, `late` seconds
-/// after; returns the windows opened and the attaches the tabs ran.
-fn attach_with_a_late_tab(late: u64) -> (usize, usize) {
+/// A tab whose open reported failure but which opened anyway, once the shell
+/// line `opens_after` returns; returns the windows opened and the attaches the
+/// tabs ran.
+fn attach_with_a_late_tab(opens_after: &str) -> (usize, usize) {
     let mut fixture = Fixture::unlocked("claude");
     fixture.screen.lock();
     fixture.start_daemon();
     fixture.wait_for("the background resume", || {
         fixture.record()["attach_after_lockout"] == true
     });
-    fs::write(fixture.root().join("late-open"), late.to_string()).unwrap();
+    fs::write(fixture.root().join("late-open"), opens_after).unwrap();
     fixture.screen.unlock();
     fixture.wait_for("the late tab", || {
         fixture.root().join("late-started").exists()
@@ -731,12 +705,17 @@ fn attach_with_a_late_tab(late: u64) -> (usize, usize) {
 
 #[test]
 fn a_tab_that_opens_after_its_open_failed_is_not_opened_again() {
-    assert_eq!(attach_with_a_late_tab(0), (1, 1));
+    assert_eq!(attach_with_a_late_tab(":"), (1, 1));
 }
 
 #[test]
 fn a_tab_that_opens_after_its_retry_closes_and_leaves_one_attach() {
-    assert_eq!(attach_with_a_late_tab(8), (2, 1));
+    assert_eq!(
+        attach_with_a_late_tab(
+            r#"until grep -q '^attach' "$HOME/claude.args"; do sleep 0.05; done"#
+        ),
+        (2, 1)
+    );
 }
 
 #[test]
