@@ -1,6 +1,7 @@
 {
   "private": true,
+  "//": "solid-js stays on 1.x: OpenCode's TUI (@opentui/solid) requires solid-js ^1.9.",
   "devDependencies": {
-    "solid-js": "1.9.18"
+    "solid-js": "1.9.20"
   }
 }
