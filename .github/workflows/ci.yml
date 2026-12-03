@@ -5,14 +5,23 @@ on:
   push:
 
 jobs:
+  # ShellCheck runs on Linux: Homebrew has no Intel macOS bottle of current ShellCheck, so the Intel runner installs an older one.
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install current ShellCheck
+        run: |
+          /home/linuxbrew/.linuxbrew/bin/brew install shellcheck
+          echo /home/linuxbrew/.linuxbrew/bin >>"$GITHUB_PATH"
+      - run: curl -fsSL -o "$HOME/.shellcheckrc" https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/.shellcheckrc
+      - run: shellcheck src/grok_register.sh
+
   test:
     name: macos-26-intel
     runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v5
-      - run: brew install shellcheck
-      - run: curl -fsSL -o "$HOME/.shellcheckrc" https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/.shellcheckrc
-      - run: shellcheck src/grok_register.sh
       # biome.jsonc extends ../../.config/biome, which is ~/.config/biome for a checkout at ~/Code/<repo>.
       - run: |
           mkdir -p "$GITHUB_WORKSPACE/../../.config/biome"
