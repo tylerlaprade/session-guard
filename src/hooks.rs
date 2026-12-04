@@ -434,6 +434,12 @@ fn write_json_config(path: &Path, root: &JsonValue) -> Result<()> {
     fs::write(path, contents).with_context(|| format!("failed to write {}", path.display()))
 }
 
+// The register templates from when a restore ran its tool under
+// `session-guard launch`, which named the tab's shell in this variable. They
+// name the installed binary, so they are matched as renderings, not exactly.
+const LAUNCHER_ERA_CLAUDE_REGISTER: &str = r#"[ "$CLAUDE_CODE_ENTRYPOINT" = cli ] || exit 0; tool_pid="$PPID"; shell_pid="${SESSION_GUARD_SHELL_PID:-}"; [ -n "$shell_pid" ] || shell_pid="$(ps -o ppid= -p "$tool_pid" | tr -d ' ')"; if [ -n "$shell_pid" ]; then @SESSION_GUARD@ register --tool claude --pid "$tool_pid" --shell-pid "$shell_pid"; else @SESSION_GUARD@ register --tool claude --pid "$tool_pid"; fi"#;
+const LAUNCHER_ERA_CODEX_REGISTER: &str = r#"tool_pid="$PPID"; shell_pid="${SESSION_GUARD_SHELL_PID:-}"; [ -n "$shell_pid" ] || shell_pid="$(ps -o ppid= -p "$tool_pid" | tr -d ' ')"; if [ -n "$shell_pid" ]; then @SESSION_GUARD@ register --tool codex --pid "$tool_pid" --shell-pid "$shell_pid"; else @SESSION_GUARD@ register --tool codex --pid "$tool_pid"; fi"#;
+
 fn old_hook_commands() -> &'static [&'static str] {
     &[
         OLD_CLAUDE_REGISTER,
@@ -468,7 +474,9 @@ fn hook_templates() -> impl Iterator<Item = &'static str> {
 /// any binary, so a reinstall replaces it and an uninstall leaves nothing.
 fn is_own_hook(command: &str) -> bool {
     old_hook_commands().contains(&command)
-        || hook_templates().any(|template| is_rendering_of(command, template))
+        || hook_templates()
+            .chain([LAUNCHER_ERA_CLAUDE_REGISTER, LAUNCHER_ERA_CODEX_REGISTER])
+            .any(|template| is_rendering_of(command, template))
 }
 
 fn is_rendering_of(command: &str, template: &str) -> bool {
@@ -783,6 +791,53 @@ mod tests {
             &test_binary().command(CLAUDE_REGISTER)
         ));
         assert!(!json_event_has_command(start, OLD_CLAUDE_REGISTER_UNGATED));
+    }
+
+    #[test]
+    fn a_refresh_replaces_the_launcher_era_register_hooks_instead_of_adding_beside_them() {
+        for (tool, file, retired, current) in [
+            (
+                "claude",
+                "settings.json",
+                LAUNCHER_ERA_CLAUDE_REGISTER,
+                CLAUDE_REGISTER,
+            ),
+            (
+                "codex",
+                "hooks.json",
+                LAUNCHER_ERA_CODEX_REGISTER,
+                CODEX_REGISTER,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(file);
+            let installed = test_binary().command(retired);
+            fs::write(
+                &path,
+                json!({"hooks": {"SessionStart": [{
+                    "matcher": "startup|resume",
+                    "hooks": [{"type": "command", "command": installed}]
+                }]}})
+                .to_string(),
+            )
+            .unwrap();
+
+            assert!(install_at(crate::tool(tool), &path).unwrap().changed);
+
+            let root = read_json_config(&path).unwrap();
+            let start = root["hooks"]["SessionStart"].as_array().unwrap();
+            assert!(json_event_has_command(
+                start,
+                &test_binary().command(current)
+            ));
+            assert!(!json_event_has_command(start, &installed), "{tool}");
+            let registers = start
+                .iter()
+                .flat_map(|group| group["hooks"].as_array().unwrap())
+                .filter(|hook| hook["command"].as_str().unwrap().contains(" register "))
+                .count();
+            assert_eq!(registers, 1, "{tool}");
+        }
     }
 
     #[test]
