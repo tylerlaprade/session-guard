@@ -194,9 +194,11 @@ pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+// The tab's shell outlives the command, so a tool that dies leaves the tab at
+// a prompt where its restore can be typed again.
 pub fn shell_line(directory: &Path, command: &str) -> String {
     format!(
-        "cd {} && exec {}",
+        "cd {} && {}",
         shell_quote(&directory.display().to_string()),
         command
     )

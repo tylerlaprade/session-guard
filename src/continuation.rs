@@ -175,6 +175,9 @@ fn apply_event(record: &mut SessionRecord, event: &Event) {
     }
 }
 
+/// What a restore sends a session that was working when it went down.
+pub const CONTINUE: &str = "continue";
+
 pub fn should_continue(record: &SessionRecord) -> bool {
     was_interrupted(record)
         && record
@@ -209,7 +212,7 @@ pub fn restore_prompt(record: &SessionRecord) -> Option<String> {
         return Some(message);
     }
     if should_continue(record) {
-        return Some("continue".to_string());
+        return Some(CONTINUE.to_string());
     }
     let tasks = record
         .background_tasks

@@ -267,7 +267,7 @@ fn helpers_do_not_inherit_another_terminals_pty() {
 }
 
 #[test]
-fn a_filled_offer_runs_the_restore_launch_in_the_fresh_tab() {
+fn a_filled_offer_runs_the_restore_in_the_fresh_tab() {
     let mut terminal = Terminal::prepare();
     terminal.open_tab(b"");
     let offer_file = terminal.offer_file();
@@ -279,15 +279,12 @@ fn a_filled_offer_runs_the_restore_launch_in_the_fresh_tab() {
     let mut offer: Value = serde_json::from_slice(&fs::read(&offer_file).unwrap()).unwrap();
     offer["answer"] = json!({"Launch": {
         "directory": terminal.home.path(),
-        "command": format!("{} launch --session-id first-session", terminal.bin("session-guard").display()),
+        "command": "claude --resume first-session",
     }});
     fs::write(&offer_file, offer.to_string()).unwrap();
     terminal.until("RESUMED:--resume first-session");
     assert!(!terminal.output.contains("FRESH_PROMPT>"));
     assert!(!offer_file.exists());
-    let records = terminal.records();
-    assert_eq!(records[0]["state"], "active");
-    assert_eq!(records[1]["restore_pending"], true);
     terminal
         .master
         .as_mut()
@@ -295,7 +292,6 @@ fn a_filled_offer_runs_the_restore_launch_in_the_fresh_tab() {
         .write_all(b"done\n")
         .unwrap();
     terminal.until("FRESH_PROMPT>");
-    assert_eq!(terminal.records()[0]["restore_pending"], true);
 }
 
 #[test]

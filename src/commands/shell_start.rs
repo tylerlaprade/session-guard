@@ -43,8 +43,12 @@ pub fn run() -> Result<()> {
     if !untouched()? {
         return Ok(());
     }
-    Err(Command::new("/bin/sh")
-        .args(["-c", &command])
+    // The restore runs as if typed at this tab's prompt, so the user's shell
+    // functions and aliases apply; a command string makes the startup snippet
+    // skip its offer.
+    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+    Err(Command::new(shell)
+        .args(["-ic", &command])
         .current_dir(&directory)
         .exec())
     .with_context(|| format!("failed to run the restore in {}", directory.display()))

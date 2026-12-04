@@ -18,11 +18,8 @@ esac
 # Pass them as flags so register does not depend on stdin JSON field names
 # (cwd vs workspaceRoot). Older Grok still works: missing flags fall back
 # to stdin.
-shell_pid="${SESSION_GUARD_SHELL_PID:-}"
-if [ -z "$shell_pid" ]; then
-  parent="$(/bin/ps -o ppid= -p "$tool_pid" 2>/dev/null)"
-  shell_pid="${parent##* }"
-fi
+parent="$(/bin/ps -o ppid= -p "$tool_pid" 2>/dev/null)"
+shell_pid="${parent##* }"
 set -- @SESSION_GUARD@ register --tool grok --pid "$tool_pid"
 [ -n "$shell_pid" ] && set -- "$@" --shell-pid "$shell_pid"
 [ -n "$GROK_SESSION_ID" ] && set -- "$@" --session-id "$GROK_SESSION_ID"

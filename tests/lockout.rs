@@ -95,6 +95,13 @@ if [ "$1" = --bg ]; then
     echo "backgrounded · $(echo "$3" | cut -c1-8)"
     exit 0
 fi
+"$TEST_BINARY" register --tool claude --session-id "$2" --pid $$ --directory "$PWD" </dev/null >/dev/null
+exec sleep 30
+"#;
+
+// As Codex's SessionStart hook would, the stand-in registers itself.
+const CODEX: &str = r#"#!/bin/sh
+"$TEST_BINARY" register --tool codex --session-id "$2" --pid $$ --directory "$PWD" </dev/null >/dev/null
 exec sleep 30
 "#;
 
@@ -249,7 +256,7 @@ impl Fixture {
             ("log", log),
             ("alacritty", ALACRITTY),
             ("claude", CLAUDE),
-            ("codex", "#!/bin/sh\nexec sleep 30\n"),
+            ("codex", CODEX),
         ] {
             fs::write(bin.join(name), contents).unwrap();
             fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();

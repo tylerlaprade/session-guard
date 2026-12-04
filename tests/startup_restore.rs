@@ -57,6 +57,8 @@ fn run_startup(
     let bin = home.join("bin");
     fs::create_dir_all(&config).unwrap();
     fs::create_dir(&bin).unwrap();
+    // The tool a restore types into the tab: a process named like it, parked.
+    fs::copy(common::example("alacritty"), bin.join(tool)).unwrap();
     let now = Utc::now();
     let idle_since = now - Age::days(3);
     let session = "7a248d2c-865f-4829-af1b-2bee5f0c2b48";
@@ -125,7 +127,8 @@ elif "is running" in script:
 elif "working directory of focused terminal" in script:
     print("/tmp")
 else:
-    child = subprocess.Popen([os.environ["TEST_BINARY"], "launch", "--session-id", os.environ["TEST_SESSION"]],
+    directory, typed = sys.argv[sys.argv.index("-e") + 2:][:2]
+    child = subprocess.Popen(["/bin/sh", "-c", typed], cwd=directory,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
     pathlib.Path(os.environ["HOME"], "launcher.pid").write_text(str(child.pid))
@@ -141,9 +144,6 @@ else:
     )
     .unwrap();
     fs::set_permissions(&log, fs::Permissions::from_mode(0o755)).unwrap();
-    let provider = bin.join(tool);
-    fs::write(&provider, "#!/bin/sh\nexec sleep 30\n").unwrap();
-    fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
     let spawn_daemon = || {
         Command::new(env!("CARGO_BIN_EXE_session-guard"))
             .arg("daemon")
@@ -205,15 +205,6 @@ else:
                 assert_ne!(record["shell_pid"], 2_147_483_646);
                 assert_ne!(record["pid_started_at"].as_str().unwrap(), "");
                 assert_eq!(record["dead_at"], Value::Null);
-                let duplicate = Command::new(env!("CARGO_BIN_EXE_session-guard"))
-                    .args(["launch", "--session-id", session])
-                    .env("HOME", home)
-                    .output()
-                    .unwrap();
-                assert!(!duplicate.status.success());
-                assert!(
-                    String::from_utf8_lossy(&duplicate.stderr).contains("already has a live owner")
-                );
                 let owner = record["shell_pid"].as_i64().unwrap() as i32;
                 if first_owner.is_none() {
                     daemon.child.kill().unwrap();

@@ -178,11 +178,6 @@ pub fn process_arguments(pid: i32) -> Option<Vec<String>> {
     parse_process_arguments(&process_arguments_buffer(pid)?)
 }
 
-pub fn process_environment_variable(pid: i32, name: &str) -> Option<String> {
-    let [value] = process_environment_variables(pid, [name]);
-    value
-}
-
 /// Several variables from one read of a process's environment.
 #[cfg(target_os = "macos")]
 pub fn process_environment_variables<const N: usize>(
@@ -888,7 +883,7 @@ mod tests {
     fn environment_follows_the_arguments_up_to_the_first_empty_string() {
         let mut buffer = 2_i32.to_ne_bytes().to_vec();
         buffer.extend_from_slice(
-            b"/bin/codex\0\0codex\0SESSION_GUARD_SHELL_PID=7\0PATH=/bin\0SESSION_GUARD=no\0\0ptr_munge=\0",
+            b"/bin/codex\0\0codex\0LAUNCHER_PID=7\0PATH=/bin\0SESSION_GUARD=no\0\0ptr_munge=\0",
         );
         assert_eq!(
             parse_process_environment_variable(&buffer, "PATH"),
@@ -899,7 +894,7 @@ mod tests {
             Some("no".into())
         );
         assert_eq!(
-            parse_process_environment_variable(&buffer, "SESSION_GUARD_SHELL_PID=7"),
+            parse_process_environment_variable(&buffer, "LAUNCHER_PID=7"),
             None
         );
         assert_eq!(parse_process_environment_variable(&buffer, "codex"), None);
@@ -913,12 +908,8 @@ mod tests {
     fn a_live_process_reports_the_environment_it_started_with() {
         let pid = std::process::id() as i32;
         assert_eq!(
-            process_environment_variable(pid, "HOME"),
-            std::env::var("HOME").ok()
-        );
-        assert_eq!(
-            process_environment_variable(pid, "SESSION_GUARD_NO_SUCH_VARIABLE"),
-            None
+            process_environment_variables(pid, ["HOME", "SESSION_GUARD_NO_SUCH_VARIABLE"]),
+            [std::env::var("HOME").ok(), None]
         );
     }
 

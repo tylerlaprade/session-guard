@@ -17,7 +17,7 @@ Supported terminal values:
 
 | Value | Restore behavior |
 | --- | --- |
-| `ghostty` | Opens tabs in Ghostty via its native AppleScript scripting dictionary (`new tab with configuration`). No keystroke automation, so no Accessibility permission is needed. Restoration waits for the tab's launcher to register a live owner, which a tab whose surface never starts cannot do. Failed launches remain pending. One restore pass keeps its tabs in one window, even when another window comes to the front mid-restore. |
+| `ghostty` | Opens tabs in Ghostty via its native AppleScript scripting dictionary (`new tab with configuration`). No keystroke automation, so no Accessibility permission is needed. Restoration waits for the restored tool to come up, which a tab whose surface never starts cannot do. Failed launches remain pending. One restore pass keeps its tabs in one window, even when another window comes to the front mid-restore. |
 | `iterm2` | Opens tabs in the current iTerm2 window. |
 | `terminal` | Uses Terminal.app `do script`. |
 | `kitty` | Uses `kitty @ launch --type=tab`. |
@@ -52,8 +52,7 @@ Hook identity comes from the JSON payload Claude Code, Codex, and Grok provide
 on stdin, and from runner-injected environment variables when those are set.
 The installed hook commands store the tool PID, the parent shell PID, and each
 PID's process start time (`ps lstart`) when the hook process can derive them.
-A launcher that inserts an intermediate process can pass
-`SESSION_GUARD_SHELL_PID` to preserve the owning terminal shell. Codex installs
+Codex installs
 a `SessionStart` hook, a `Stop` heartbeat, and —
 on Codex 0.145+ — a `SessionEnd` hook, which Codex fires only on graceful
 shutdown. Grok hooks live in `~/.grok/hooks/` (global) and use a companion
@@ -217,39 +216,36 @@ instance that owned the tab is still running, the user ended it: the record stop
 through `restore --all` until it expires.
 
 A tool can also die alone, killed for memory or crashed, while its tab stays
-open. Closing a tab takes its shell down with the tool, so a shell that outlives
-a tool that fired no SessionEnd tells the two apart, for every tool whose clean
-exit always ends its record: not a Codex TUI on the shared server, and not an
-editor, which has no hooks. Once the grace has passed,
-the daemon types the session's `session-guard launch` into that shell's own tab,
-found by its tty, when the shell sits idle at its prompt; a shell the user has
-already put to other work is released like a closed tab. Typing into a tab
-needs Ghostty's scripting or Rex's `send`. Other terminals release the record as
-before. A terminal that fails to answer, as a command that times out does,
-leaves the session waiting for the next pass, five seconds later.
+open. The daemon watches every live tool's process through the kernel (kqueue's
+process exit notice, which reports the exit status of a process it did not
+start), so it learns of the death the moment it happens. When the tool was
+killed by a signal that only memory pressure, a crash, or `kill -9` sends (KILL,
+SEGV, BUS, ABRT, ILL, FPE, TRAP, SYS) and its shell is back at its prompt within
+two seconds, the daemon types the session's restore into that shell's own tab,
+found by its tty, with the same continuation and lost-message handling as any
+restore. A closed tab's SIGHUP, and SIGINT and SIGTERM, are stops. Typing into
+a tab needs Ghostty's scripting or Rex's `send`. Under critical memory
+pressure, or for a tool whose death the watch missed, the settle pass does the
+same once the ten-second grace has passed, for every tool whose clean exit
+always ends its record: not a Codex TUI on the shared server, and not an
+editor, which has no hooks. A shell the user has already put to other work is
+released like a closed tab, and a terminal that fails to answer leaves the
+session waiting for the next pass, five seconds later. A tool is watched only
+once it has come up, so one that crashes at startup is not typed back in a
+loop.
 
-A restored tab's launcher handles the same death itself. When the tool is
-killed by a signal that only memory pressure, a crash, or `kill -9` sends
-(KILL, SEGV, BUS, ABRT, ILL, FPE, TRAP, SYS) after it registered, the launcher
-claims the session again and resumes it in place, after waiting out any
-critical memory pressure. A closed tab's SIGHUP, and SIGINT and SIGTERM, are
-stops, and a tool that dies before it registers is not relaunched, so a crash
-at startup cannot loop. Either way, the resume gets the same continuation and
-lost-message handling as any restore. Any other failed exit marks the session
-recoverable, unless the tool fired its SessionEnd first: Claude exits 1 on a
-closed tab's SIGHUP after its SessionEnd, so that end is settled like any
-other, and a tab closed under a running terminal retires its session.
-
-Restored tabs run through `session-guard launch`. That foreground controller
-registers its process identity before starting the provider in the user's
-interactive shell, preserving shell wrappers. It remains alive for the command's
-lifetime. Provider hooks can update the tool PID afterward, but restoration and
-liveness do not depend on another hook or user prompt. A restore is confirmed
-only after a fresh live owner is registered; an open tab alone is insufficient.
+A restore types the tool's own resume command at the tab's shell, run in the
+session's folder, as someone resuming it by hand would: `claude --resume <id>`,
+`codex resume <id>`, an editor's exact command. Nothing stands between the shell
+and the tool, so the user's shell functions apply and a terminal that reruns
+programs after it restarts, as Rex does, trusts the restored one like any other.
+A restore is confirmed only once the tool is up: its hook registers it, or the
+daemon finds the tool's process, started for this restore and naming the
+session, and records it as the owner. An open tab alone is insufficient.
 
 Registry updates replace complete, synced snapshots under a stable lock.
-Pending records remain on disk throughout launch. A failed launch retains its
-recovery record and reports the failure.
+Pending records remain on disk throughout a restore. A failed restore retains
+its recovery record and reports the failure.
 
 ### Reusing Ghostty's first tab
 
@@ -274,7 +270,7 @@ no process listing, so a new tab in a running Ghostty costs little more than
 starting the binary. The shell decides nothing about what to restore.
 An offer from a new Ghostty instance counts as that instance's relaunch, and
 the daemon's ordinary restore pass runs at once. The pass opens its first
-session in the offered tab instead of a new one, running the same launch
+session in the offered tab instead of a new one, running the same restore
 command, and opens the rest as new tabs. When nothing needs restoring, the
 daemon declines within about a second and the shell shows its prompt.
 
@@ -413,10 +409,16 @@ session-guard lockout --wait  # launches a terminal that is not running and wait
 
 ### Continuing interrupted work
 
-Claude, Codex, and Grok restores append the ordinary prompt `continue` only
-when an interrupted session has confirmed working status. Idle, stopped,
-waiting, unknown, and legacy recovery records reopen without a prompt.
-OpenCode currently reopens without automatic continuation.
+A restore continues an interrupted session only when it had confirmed working
+status. Idle, stopped, waiting, unknown, and legacy recovery records reopen
+without a prompt. Codex and Grok restores append the ordinary prompt
+`continue`. A Claude restore instead sets `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`
+on the resume command it types, which has Claude re-run the turn that was cut
+off and record the nudge as its own, not as something the user typed. The
+variable is undocumented and internal to Claude Code. Claude re-runs any turn
+it finds cut off under it, including one a tab closed with Cmd+W ended, so it
+belongs only on a restore after an unplanned death, never in settings. OpenCode
+currently reopens without automatic continuation.
 
 Claude's native `sessions/<pid>.json` supplies its status. Claude deletes that
 file as it exits, before its SessionEnd hook runs, so the daemon records the
@@ -575,9 +577,14 @@ that command without asking when one of its trust rules names it, as one does
 for `claude --resume <id>` typed at a shell. A block whose chosen resume record
 is trusted and names the session is left to Rex, since typing the resume as
 well would start the session twice, and the daemon awaits the session's owner
-there as for any restore. Rex does not trust a session session-guard restored,
-because `session-guard launch` stands between the shell and the tool (Rex calls
-that wrapped), so session-guard types those itself.
+there as for any restore. Rex reruns a plain resume, so a session that was cut
+off mid-work comes back idle; it cannot pass the variable that has Claude go on
+(see Continuing interrupted work). To have those continue, turn off Rex's own
+rerun of Claude in its `init.lua`, and session-guard restores them instead:
+
+```lua
+rex.set("resume.trust.claude", false)
+```
 
 The tab in view comes back first. It is the selected tab of the Rex session the
 app shows in its front window, which the app keeps in its preferences as

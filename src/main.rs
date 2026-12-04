@@ -332,11 +332,6 @@ enum Command {
     #[command(hide = true)]
     ShellStart,
     #[command(hide = true)]
-    Launch {
-        #[arg(long)]
-        session_id: String,
-    },
-    #[command(hide = true)]
     AttachTab {
         session_id: String,
     },
@@ -405,7 +400,6 @@ fn main() -> Result<()> {
         Command::Status => commands::status::run(),
         Command::Activity => continuation::record_hook(),
         Command::ShellStart => commands::shell_start::run(),
-        Command::Launch { session_id } => commands::launch::run(&session_id),
         Command::AttachTab { session_id } => commands::attach_tab::run(&session_id),
         Command::LastSession { tool, shell_pid } => commands::last_session::run(tool, shell_pid),
         Command::Register {

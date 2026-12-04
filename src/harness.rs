@@ -30,9 +30,9 @@ pub(crate) const ACTIVITY_COMMAND: &str = "@SESSION_GUARD@ activity";
 // `claude` launched inside a VS Code integrated terminal is still "cli".
 // (Headless remote workers never register via hooks anyway; the process scan
 // tracks them.)
-pub(crate) const CLAUDE_REGISTER: &str = r#"[ "$CLAUDE_CODE_ENTRYPOINT" = cli ] || exit 0; tool_pid="$PPID"; shell_pid="${SESSION_GUARD_SHELL_PID:-}"; [ -n "$shell_pid" ] || shell_pid="$(ps -o ppid= -p "$tool_pid" | tr -d ' ')"; if [ -n "$shell_pid" ]; then @SESSION_GUARD@ register --tool claude --pid "$tool_pid" --shell-pid "$shell_pid"; else @SESSION_GUARD@ register --tool claude --pid "$tool_pid"; fi"#;
+pub(crate) const CLAUDE_REGISTER: &str = r#"[ "$CLAUDE_CODE_ENTRYPOINT" = cli ] || exit 0; tool_pid="$PPID"; shell_pid="$(ps -o ppid= -p "$tool_pid" | tr -d ' ')"; if [ -n "$shell_pid" ]; then @SESSION_GUARD@ register --tool claude --pid "$tool_pid" --shell-pid "$shell_pid"; else @SESSION_GUARD@ register --tool claude --pid "$tool_pid"; fi"#;
 pub(crate) const CLAUDE_DEREGISTER: &str = "@SESSION_GUARD@ deregister";
-pub(crate) const CODEX_REGISTER: &str = r#"tool_pid="$PPID"; shell_pid="${SESSION_GUARD_SHELL_PID:-}"; [ -n "$shell_pid" ] || shell_pid="$(ps -o ppid= -p "$tool_pid" | tr -d ' ')"; if [ -n "$shell_pid" ]; then @SESSION_GUARD@ register --tool codex --pid "$tool_pid" --shell-pid "$shell_pid"; else @SESSION_GUARD@ register --tool codex --pid "$tool_pid"; fi"#;
+pub(crate) const CODEX_REGISTER: &str = r#"tool_pid="$PPID"; shell_pid="$(ps -o ppid= -p "$tool_pid" | tr -d ' ')"; if [ -n "$shell_pid" ]; then @SESSION_GUARD@ register --tool codex --pid "$tool_pid" --shell-pid "$shell_pid"; else @SESSION_GUARD@ register --tool codex --pid "$tool_pid"; fi"#;
 pub(crate) const CODEX_DEREGISTER: &str = "@SESSION_GUARD@ deregister";
 // Grok expands $VAR / ${VAR} in hook `command` strings and fails the hook when
 // the var is unset. $PPID is a shell special, not an env var, so inline Claude-
@@ -287,6 +287,10 @@ pub struct Harness {
     /// Rebuilds a message the user sent that never reached the transcript, so
     /// the restore can send it again.
     pub lost_message: Option<fn(&crate::sessions::SessionRecord) -> Option<String>>,
+    /// An environment assignment under which the tool re-runs a turn that was
+    /// cut off, when it resumes. A restore sets it in place of sending
+    /// `continue`, which the transcript would show as the user's own words.
+    pub continues_with: Option<&'static str>,
     /// Wire name: the `--tool` value, and how sessions are stored on disk.
     pub id: &'static str,
     /// Name for human-facing output.
@@ -322,6 +326,8 @@ pub static HARNESSES: &[Harness] = &[
         was_working: Some(crate::continuation::claude_was_working),
         observe_activity: Some(crate::continuation::claude_activity),
         lost_message: Some(crate::continuation::claude_lost_message),
+        // Undocumented and internal to Claude Code, read from its bundle.
+        continues_with: Some("CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1"),
         display_name: "Claude Code",
         binary: "claude",
         home: ToolPath {
@@ -363,6 +369,7 @@ pub static HARNESSES: &[Harness] = &[
         was_working: Some(crate::continuation::codex_was_working),
         observe_activity: None,
         lost_message: None,
+        continues_with: None,
         display_name: "Codex",
         binary: "codex",
         home: ToolPath {
@@ -413,6 +420,7 @@ pub static HARNESSES: &[Harness] = &[
         was_working: Some(crate::continuation::activity_was_working),
         observe_activity: None,
         lost_message: None,
+        continues_with: None,
         display_name: "Grok",
         binary: "grok",
         home: ToolPath {
@@ -452,6 +460,7 @@ pub static HARNESSES: &[Harness] = &[
         was_working: None,
         observe_activity: None,
         lost_message: None,
+        continues_with: None,
         display_name: "OpenCode",
         binary: "opencode",
         // OpenCode splits config (~/.config/opencode) from state; the state
@@ -508,6 +517,7 @@ pub static EDITOR: Harness = Harness {
     was_working: None,
     observe_activity: None,
     lost_message: None,
+    continues_with: None,
     display_name: "editor",
     binary: "hx",
     home: ToolPath {

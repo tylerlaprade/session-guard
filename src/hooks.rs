@@ -1083,7 +1083,6 @@ SessionEnd = [{{ hooks = [{{ type = 'command', command = '{OLD_CODEX_DEREGISTER_
             &test_binary().command(GROK_DEREGISTER)
         ));
         let script = fs::read_to_string(&script_path).unwrap();
-        assert!(script.contains("SESSION_GUARD_SHELL_PID"));
         assert!(script.contains("GROK_SESSION_ID"));
         assert!(script.contains("GROK_WORKSPACE_ROOT"));
         assert!(script.contains("/bin/ps"));

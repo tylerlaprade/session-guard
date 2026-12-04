@@ -5,7 +5,6 @@ pub mod deregister;
 pub mod install;
 pub mod install_hooks;
 pub mod last_session;
-pub mod launch;
 pub mod register;
 pub mod restore;
 pub mod shell_start;
