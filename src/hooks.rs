@@ -429,9 +429,33 @@ fn write_json_config(path: &Path, root: &JsonValue) -> Result<()> {
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
 
-    let mut contents = serde_json::to_string_pretty(root)?;
-    contents.push('\n');
+    let indent = existing_indent(path);
+    let mut contents = Vec::new();
+    let formatter = serde_json::ser::PrettyFormatter::with_indent(&indent);
+    serde::Serialize::serialize(
+        root,
+        &mut serde_json::Serializer::with_formatter(&mut contents, formatter),
+    )?;
+    contents.push(b'\n');
     fs::write(path, contents).with_context(|| format!("failed to write {}", path.display()))
+}
+
+/// The indentation a settings file already uses, read from its first indented
+/// line, so rewriting its hooks leaves the rest as its owner's formatter keeps
+/// it. A new file gets two spaces.
+fn existing_indent(path: &Path) -> Vec<u8> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|contents| {
+            contents.lines().find_map(|line| {
+                let indent: String = line
+                    .chars()
+                    .take_while(|character| matches!(character, ' ' | '\t'))
+                    .collect();
+                (!indent.is_empty()).then_some(indent)
+            })
+        })
+        .map_or_else(|| b"  ".to_vec(), String::into_bytes)
 }
 
 // The register templates from when a restore ran its tool under
@@ -837,6 +861,30 @@ mod tests {
                 .filter(|hook| hook["command"].as_str().unwrap().contains(" register "))
                 .count();
             assert_eq!(registers, 1, "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_settings_files_own_indentation() {
+        for indent in ["\t", "    ", "  "] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("hooks.json");
+            fs::write(&path, format!("{{\n{indent}\"model\": \"x\"\n}}\n")).unwrap();
+
+            assert!(install_at(crate::tool("codex"), &path).unwrap().changed);
+
+            let written = fs::read_to_string(&path).unwrap();
+            assert!(
+                written.starts_with(&format!("{{\n{indent}\"")),
+                "{indent:?}: {written}"
+            );
+            assert!(
+                written.lines().skip(1).all(|line| {
+                    let rest = line.trim_start_matches(indent);
+                    !rest.starts_with([' ', '\t'])
+                }),
+                "{indent:?}: {written}"
+            );
         }
     }
 
