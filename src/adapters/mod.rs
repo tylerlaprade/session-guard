@@ -41,10 +41,27 @@ pub trait TerminalAdapter {
     fn caught_up(&self) -> bool {
         true
     }
-    /// Every terminal's tty with its (window, tab) position, for a terminal
-    /// whose scripting exposes its tab order.
-    fn tab_positions(&self) -> Result<Vec<((u32, u32), String)>> {
+    /// Every terminal's place among the tabs, for a terminal whose scripting
+    /// exposes its tab order.
+    fn tab_positions(&self) -> Result<Vec<TabPlace>> {
         Ok(Vec::new())
+    }
+    /// The tabs as the terminal shows them now, for a terminal whose tabs
+    /// outlive it and that names them.
+    fn tabs_on_screen(&self) -> Result<TabsOnScreen> {
+        Ok(TabsOnScreen::default())
+    }
+    /// Whether the terminal starts the session in the tab a `TerminalTab`
+    /// names again on its own after it restarts, as Rex does with a command it
+    /// trusts.
+    fn resumes_itself(&self, _tab: &str, _session_id: &str) -> Result<bool> {
+        Ok(false)
+    }
+    /// Puts the tab on `tty`, which a restore pass opened first because it was
+    /// in view, back after the `later` tabs that came before it, and selects
+    /// it, for a terminal whose new tabs follow the one opened before them.
+    fn return_in_view_tab(&self, _tty: &str, _later: usize) -> Result<()> {
+        Ok(())
     }
     /// Runs `command` at the prompt of the tab on `tty`, replacing anything
     /// typed there. False when no tab has that tty, or the terminal's
@@ -65,6 +82,46 @@ pub trait TerminalAdapter {
     /// Gives the focus back once a restore pass has opened its last tab.
     fn return_focus(&self, _focus: &Focus) -> Result<()> {
         Ok(())
+    }
+}
+
+/// A terminal's tty with its (window, tab) position, and whether its tab is
+/// the selected one in the front window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabPlace {
+    pub position: (u32, u32),
+    pub tty: String,
+    pub in_view: bool,
+}
+
+/// A terminal's tabs by the ids it names them with: those in the tab in view,
+/// and every tab from the top of the sidebar or tab bar down.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TabsOnScreen {
+    pub in_view: Vec<String>,
+    pub order: Vec<String>,
+}
+
+impl TabsOnScreen {
+    /// Where a tab comes in a restore: the tab in view first, then the rest
+    /// as they are shown, then tabs the terminal does not show.
+    #[must_use]
+    pub fn restore_rank(&self, tab: Option<&str>) -> (bool, usize) {
+        let Some(tab) = tab else {
+            return (true, usize::MAX);
+        };
+        (
+            !self.in_view.iter().any(|shown| shown == tab),
+            self.order
+                .iter()
+                .position(|shown| shown == tab)
+                .unwrap_or(usize::MAX),
+        )
+    }
+
+    #[must_use]
+    pub fn shows(&self, tab: &str) -> bool {
+        self.order.iter().any(|shown| shown == tab)
     }
 }
 
@@ -216,5 +273,26 @@ pub fn run_capture_timeout(
             anyhow::bail!("{description} timed out after {}s", timeout.as_secs());
         }
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restore_ranks_the_tab_in_view_first_then_the_order_shown() {
+        let tabs = TabsOnScreen {
+            in_view: vec!["b".to_string()],
+            order: vec!["a".to_string(), "b".to_string(), "c".to_string()],
+        };
+        let mut ranked = [Some("c"), None, Some("gone"), Some("a"), Some("b")];
+        ranked.sort_by_key(|tab| tabs.restore_rank(*tab));
+        assert_eq!(
+            ranked,
+            [Some("b"), Some("a"), Some("c"), None, Some("gone")]
+        );
+        assert!(tabs.shows("c"));
+        assert!(!tabs.shows("gone"));
     }
 }

@@ -1,4 +1,4 @@
-use super::{Focus, Selection, TerminalAdapter, run_checked};
+use super::{Focus, Selection, TabPlace, TerminalAdapter, run_checked};
 use crate::{TerminalKind, process};
 use anyhow::{Context, Result};
 use std::cell::RefCell;
@@ -141,7 +141,7 @@ impl TerminalAdapter for Ghostty {
         .map(drop)
     }
 
-    fn tab_positions(&self) -> Result<Vec<((u32, u32), String)>> {
+    fn tab_positions(&self) -> Result<Vec<TabPlace>> {
         let mut osa = Command::new("osascript");
         osa.args(["-e", include_str!("ghostty_tab_order.applescript")]);
         let reply = super::run_capture_timeout(
@@ -150,6 +150,25 @@ impl TerminalAdapter for Ghostty {
             Duration::from_secs(2),
         )?;
         Ok(parse_tab_positions(&reply))
+    }
+
+    // Ghostty selects every tab its scripting adds and puts each after the
+    // selected one, so a pass's tabs follow its first in the order opened.
+    fn return_in_view_tab(&self, tty: &str, later: usize) -> Result<()> {
+        let mut osa = Command::new("osascript");
+        osa.args([
+            "-e",
+            include_str!("ghostty_return_in_view_tab.applescript"),
+            tty,
+            &later.to_string(),
+        ]);
+        let reply = super::run_capture_timeout(
+            &mut osa,
+            "returning the tab in view to its place",
+            FOCUS_TIMEOUT,
+        )?;
+        anyhow::ensure!(reply == "placed", "no Ghostty tab has {tty}");
+        Ok(())
     }
 
     // One `text:` action writes Ctrl-U, the command, and Return to the tab in
@@ -209,14 +228,18 @@ fn return_focus_command(focus: &Focus) -> Command {
     osa
 }
 
-fn parse_tab_positions(reply: &str) -> Vec<((u32, u32), String)> {
+fn parse_tab_positions(reply: &str) -> Vec<TabPlace> {
     reply
         .lines()
         .filter_map(|line| {
             let mut fields = line.split('\t');
             let window = fields.next()?.parse().ok()?;
             let tab = fields.next()?.parse().ok()?;
-            Some(((window, tab), fields.next()?.to_string()))
+            Some(TabPlace {
+                position: (window, tab),
+                tty: fields.next()?.to_string(),
+                in_view: fields.next()? == "1",
+            })
         })
         .collect()
 }
@@ -274,17 +297,34 @@ mod tests {
     }
 
     #[test]
-    fn tab_positions_pair_each_tty_with_its_window_and_tab() {
+    fn tab_positions_pair_each_tty_with_its_window_and_tab_and_whether_it_is_in_view() {
+        let place = |position, tty: &str, in_view| TabPlace {
+            position,
+            tty: tty.to_string(),
+            in_view,
+        };
         assert_eq!(
             parse_tab_positions(
-                "1\t1\t/dev/ttys000\n1\t2\t/dev/ttys003\n2\t1\t/dev/ttys009\nnoise"
+                "1\t1\t/dev/ttys000\t0\n1\t2\t/dev/ttys003\t1\n2\t1\t/dev/ttys009\t0\nnoise\n1\t3\t/dev/ttys004"
             ),
             vec![
-                ((1, 1), "/dev/ttys000".to_string()),
-                ((1, 2), "/dev/ttys003".to_string()),
-                ((2, 1), "/dev/ttys009".to_string()),
+                place((1, 1), "/dev/ttys000", false),
+                place((1, 2), "/dev/ttys003", true),
+                place((2, 1), "/dev/ttys009", false),
             ]
         );
+    }
+
+    /// The tab's id is read before the move, since the move changes the index
+    /// that names the loop's tab.
+    #[test]
+    fn the_tab_in_view_is_selected_by_its_id_after_it_moves() {
+        let script = include_str!("ghostty_return_in_view_tab.applescript");
+        assert!(
+            script.find("set tabId to id of ghosttyTab").unwrap()
+                < script.find("move_tab:").unwrap()
+        );
+        assert!(script.contains("whose id is tabId"));
     }
 
     /// A pass's first tab goes wherever Ghostty puts it; the rest go into

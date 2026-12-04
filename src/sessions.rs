@@ -110,6 +110,10 @@ pub struct SessionRecord {
     // reopen in the order they had.
     #[serde(default)]
     pub tab_position: Option<(u32, u32)>,
+    // Whether its tab was the selected one in the terminal's front window when
+    // last observed, so a restore opens it first.
+    #[serde(default)]
+    pub tab_in_view: bool,
     // The tab as the terminal holding it names it, when that terminal names
     // its tabs. The session belongs to that terminal rather than the
     // configured one, and a restore can find the tab if the terminal brought it
@@ -176,6 +180,7 @@ impl SessionRecord {
             background_tasks: None,
             command: None,
             tab_position: None,
+            tab_in_view: false,
             terminal_tab: pid.and_then(crate::adapters::terminal_tab),
             launched_in: None,
             tab_ended_by_reboot: false,
@@ -220,6 +225,7 @@ impl SessionRecord {
             background_tasks: None,
             command: None,
             tab_position: None,
+            tab_in_view: false,
             terminal_tab: None,
             launched_in: None,
             tab_ended_by_reboot: false,
@@ -402,7 +408,10 @@ pub fn register(path: &Path, mut record: SessionRecord) -> Result<()> {
             .iter()
             .find(|previous| previous.session_id == record.session_id)
         {
-            record.tab_position = record.tab_position.or(previous.tab_position);
+            if record.tab_position.is_none() {
+                record.tab_position = previous.tab_position;
+                record.tab_in_view = previous.tab_in_view;
+            }
             if record.launched_in.is_none() {
                 record.launched_in.clone_from(&previous.launched_in);
             }

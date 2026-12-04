@@ -1,4 +1,4 @@
-use super::{NamedTab, Selection, TerminalAdapter, TerminalTab, run_capture_timeout};
+use super::{NamedTab, Selection, TabsOnScreen, TerminalAdapter, TerminalTab, run_capture_timeout};
 use crate::{TerminalKind, process};
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -252,6 +252,45 @@ struct ListedSession {
 }
 
 #[derive(Deserialize)]
+struct SessionWindows {
+    active_window_id: Option<String>,
+    windows: Vec<ListedWindow>,
+}
+
+#[derive(Deserialize)]
+struct ListedWindow {
+    window_id: String,
+    focused_block_id: Option<String>,
+    layers: Vec<ListedLayer>,
+}
+
+#[derive(Deserialize)]
+struct ListedLayer {
+    blocks: Vec<ListedBlock>,
+}
+
+#[derive(Deserialize)]
+struct FocusedSession {
+    #[serde(rename = "sessionID")]
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+struct ResumeRecords {
+    records: Vec<ResumeRecord>,
+}
+
+#[derive(Deserialize)]
+struct ResumeRecord {
+    #[serde(default)]
+    chosen: bool,
+    #[serde(default)]
+    trusted: bool,
+    #[serde(default)]
+    command: Vec<String>,
+}
+
+#[derive(Deserialize)]
 struct BlockList {
     blocks: Vec<ListedBlock>,
 }
@@ -316,6 +355,77 @@ fn home_for(rex: &Path, tab: &TerminalTab) -> Result<Option<String>> {
         .filter(|holder| sessions.contains(holder)))
 }
 
+/// The Rex session the app shows in its front window. The app keeps it in its
+/// preferences, and a session another server holds names no tab here.
+fn focused_session() -> Option<String> {
+    let mut osa = Command::new("osascript");
+    osa.args([
+        "-e",
+        include_str!("rex_focused_session.applescript"),
+        TerminalKind::Rex.bundle_id(),
+    ]);
+    let reply = run_capture_timeout(
+        &mut osa,
+        "asking which Rex session is in view",
+        FIND_APP_TIMEOUT,
+    )
+    .ok()?;
+    serde_json::from_str::<FocusedSession>(&reply)
+        .ok()
+        .map(|focused| focused.session_id)
+}
+
+fn session_windows(rex: &Path, session: &str) -> Result<SessionWindows> {
+    let mut list = rex_command(rex);
+    list.args(["window", "ls", "-s", session, "--json"]);
+    serde_json::from_str(&run_capture_timeout(
+        &mut list,
+        "listing a Rex session's tabs",
+        COMMAND_TIMEOUT,
+    )?)
+    .context("Rex's tab list is not readable")
+}
+
+/// Every block from the top of the sidebar down: the Rex sessions in their
+/// order, each one's tabs in theirs. The tab in view is the selected one in
+/// the session the app shows, and its focused block leads.
+fn on_screen(sessions: &[(String, SessionWindows)], focused: Option<&str>) -> TabsOnScreen {
+    let mut tabs = TabsOnScreen::default();
+    for (session, listing) in sessions {
+        for window in &listing.windows {
+            let mut blocks: Vec<String> = window
+                .layers
+                .iter()
+                .flat_map(|layer| layer.blocks.iter().map(|block| block.block_id.clone()))
+                .collect();
+            if let Some(focused_block) = &window.focused_block_id
+                && let Some(index) = blocks.iter().position(|block| block == focused_block)
+            {
+                let block = blocks.remove(index);
+                blocks.insert(0, block);
+            }
+            if focused == Some(session.as_str())
+                && listing.active_window_id.as_deref() == Some(window.window_id.as_str())
+            {
+                tabs.in_view.clone_from(&blocks);
+            }
+            tabs.order.extend(blocks);
+        }
+    }
+    tabs
+}
+
+/// Whether Rex reruns `session_id` in a block whose resume records are
+/// `reply`: the record a restart uses names the session, and Rex trusts it
+/// enough to run it without asking.
+fn resumes(reply: &str, session_id: &str) -> Result<bool> {
+    let listed: ResumeRecords =
+        serde_json::from_str(reply).context("Rex's resume records are not readable")?;
+    Ok(listed.records.iter().any(|record| {
+        record.chosen && record.trusted && record.command.iter().any(|word| word == session_id)
+    }))
+}
+
 fn block_at_prompt(rex: &Path, block: &str) -> Option<Result<bool>> {
     let mut call = rex_command(rex);
     call.args(["block", "call", "-b", block, "process"]);
@@ -367,6 +477,39 @@ impl TerminalAdapter for Rex {
             thread::sleep(PROMPT_POLL);
         }
         Ok(())
+    }
+
+    // Asking the app takes an `AppleScript` call, so it runs while the server
+    // lists the tabs.
+    fn tabs_on_screen(&self) -> Result<TabsOnScreen> {
+        let rex = executable()?;
+        wait_for_server(&rex)?;
+        let (focused, sessions) = thread::scope(|scope| {
+            let focused = scope.spawn(focused_session);
+            let sessions = listed_sessions(&rex).and_then(|sessions| {
+                sessions
+                    .into_iter()
+                    .map(|session| {
+                        let windows = session_windows(&rex, &session)?;
+                        Ok((session, windows))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            });
+            (focused.join().ok().flatten(), sessions)
+        });
+        Ok(on_screen(&sessions?, focused.as_deref()))
+    }
+
+    // Rex reruns the command a program in the block reported once its server
+    // is back, so typing it as well would start the session twice.
+    fn resumes_itself(&self, tab: &str, session_id: &str) -> Result<bool> {
+        let rex = executable()?;
+        let mut call = rex_command(&rex);
+        call.args(["block", "call", "-b", tab, "program_resume_records"]);
+        resumes(
+            &run_capture_timeout(&mut call, "asking Rex what it resumes", COMMAND_TIMEOUT)?,
+            session_id,
+        )
     }
 
     // A shell Rex just brought back may still be starting, and what it runs from
@@ -681,6 +824,86 @@ esac
             calls,
             ["new app -c /me/app --json", "send -b block:4 resume"]
         );
+    }
+
+    fn windows(reply: &str) -> SessionWindows {
+        serde_json::from_str(reply).unwrap()
+    }
+
+    // Two Rex sessions as `rex window ls --json` lists them: the first has
+    // one tab, the second two, its second tab split with the right block
+    // focused.
+    fn two_sessions() -> Vec<(String, SessionWindows)> {
+        let tab = |window: &str, focused: &str, blocks: &[&str]| {
+            let blocks: Vec<String> = blocks
+                .iter()
+                .map(|block| format!(r#"{{"block_id":"{block}","label":"shell"}}"#))
+                .collect();
+            format!(
+                r#"{{"window_id":"{window}","label":"x","focused_block_id":"{focused}","layers":[{{"layer_id":"l","kind":"tiled","blocks":[{}]}}]}}"#,
+                blocks.join(",")
+            )
+        };
+        vec![
+            (
+                "session:1".to_string(),
+                windows(&format!(
+                    r#"{{"revision":1,"session_id":"session:1","active_window_id":"window:1","windows":[{}]}}"#,
+                    tab("window:1", "block:1", &["block:1"])
+                )),
+            ),
+            (
+                "session:2".to_string(),
+                windows(&format!(
+                    r#"{{"revision":1,"session_id":"session:2","active_window_id":"window:3","windows":[{},{}]}}"#,
+                    tab("window:2", "block:2", &["block:2"]),
+                    tab("window:3", "block:4", &["block:3", "block:4"])
+                )),
+            ),
+        ]
+    }
+
+    #[test]
+    fn tabs_come_from_the_top_of_the_sidebar_with_the_one_in_view_marked() {
+        let tabs = on_screen(&two_sessions(), Some("session:2"));
+        assert_eq!(tabs.in_view, ["block:4", "block:3"]);
+        assert_eq!(tabs.order, ["block:1", "block:2", "block:4", "block:3"]);
+    }
+
+    #[test]
+    fn no_tab_is_in_view_when_the_app_shows_a_session_this_server_lacks() {
+        for focused in [None, Some("session:other")] {
+            let tabs = on_screen(&two_sessions(), focused);
+            assert_eq!(tabs.in_view, Vec::<String>::new());
+            assert_eq!(tabs.order.len(), 4);
+        }
+    }
+
+    #[test]
+    fn rex_resumes_a_session_only_by_the_trusted_record_a_restart_uses() {
+        let record = |fields: &str| {
+            format!(
+                r#"{{"records":[{{"owner":{{"pid":1,"name":"2.1"}},"program":"claude","reported_at":"2026-12-03T20:40:58Z",{fields}"command":["claude","--resume","abc"]}}]}}"#
+            )
+        };
+        assert!(
+            resumes(
+                &record(r#""chosen":true,"trusted":true,"rule":"claude","#),
+                "abc"
+            )
+            .unwrap()
+        );
+        assert!(!resumes(&record(r#""chosen":true,"trusted":true,"#), "other").unwrap());
+        assert!(
+            !resumes(
+                &record(r#""chosen":true,"untrusted_reason":"wrapped","#),
+                "abc"
+            )
+            .unwrap()
+        );
+        assert!(!resumes(&record(r#""trusted":true,"#), "abc").unwrap());
+        assert!(!resumes(r#"{"records":[]}"#, "abc").unwrap());
+        assert!(resumes("not json", "abc").is_err());
     }
 
     #[test]

@@ -563,11 +563,31 @@ is up. It does this after a reboot and after a server crash that did not reboot
 the Mac (see Restarting a crashed terminal).
 
 Rex's server answers only once it has brought back its saved sessions, so a
-restore starts the moment the server answers, with no settling time. Each Rex
-tab gets its own restore with no window focus to share, so every tab's resume
-is typed at once and their sessions start together. If any session fails to
-resume, a macOS notification names it; a restore that works shows itself in the
-tabs it fills.
+restore starts the moment the server answers, with no settling time. Once the
+server's process is gone, the daemon looks for its return every second for two
+minutes, instead of at its five-second settle pass. Between outages that
+costs one kernel call a second, which asks whether the server's process is
+still there.
+
+Rex reruns some sessions itself. A program in a block can report the command
+that starts it again (Rex's OSC 7577), and once the server is back, Rex runs
+that command without asking when one of its trust rules names it, as one does
+for `claude --resume <id>` typed at a shell. A block whose chosen resume record
+is trusted and names the session is left to Rex, since typing the resume as
+well would start the session twice, and the daemon awaits the session's owner
+there as for any restore. Rex does not trust a session session-guard restored,
+because `session-guard launch` stands between the shell and the tool (Rex calls
+that wrapped), so session-guard types those itself.
+
+The tab in view comes back first. It is the selected tab of the Rex session the
+app shows in its front window, which the app keeps in its preferences as
+`Workspace.lastFocusedSession`, and when the app names a session this server
+lacks, no tab is in view. Its resume is typed alone, and the rest follow
+together once it has started, in the order the sidebar shows them: the Rex
+sessions from the top, each one's tabs in theirs. Rex reruns its trusted
+commands together on its own, so this order governs only the resumes
+session-guard types. If any session fails to resume, a macOS notification
+names it; a restore that works shows itself in the tabs it fills.
 
 ### Restarting a crashed terminal
 
@@ -599,10 +619,18 @@ Someone who switched to another app while the tabs opened stays there.
 ### Tab order
 
 Once a minute the daemon reads Ghostty's tab order through its scripting
-dictionary and records each live session's window and tab by its shell's tty.
-A restore reopens tabs in that order, and a reused first tab takes the session
-that was first. Tabs from several windows reopen in one window, in window
-order. Sessions never seen in a tab follow in their existing order.
+dictionary and records each live session's window and tab by its shell's tty,
+and whether its tab is the selected one in Ghostty's front window, the tab in
+view. A restore opens the tab in view first and the rest in their order, and a
+reused first tab takes the tab in view. Tabs from several windows reopen in one
+window, in window order. Sessions never seen in a tab follow in their existing
+order.
+
+Ghostty puts each tab its scripting adds right after the one added before it,
+so the tab in view starts out first. Once the pass has opened its last tab, it
+moves the tab in view past the tabs that stood before it, with Ghostty's
+`move_tab` action, and selects it, so the tabs end in their old order with the
+same one in view.
 
 ### Editors
 

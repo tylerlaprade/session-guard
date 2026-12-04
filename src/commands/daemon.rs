@@ -1,4 +1,6 @@
-use crate::adapters::{NamedTab, Selection, TerminalAdapter, adapter_for, shell_quote};
+use crate::adapters::{
+    NamedTab, Selection, TabsOnScreen, TerminalAdapter, adapter_for, shell_quote,
+};
 use crate::cargo_targets;
 use crate::harness::{Discovery, Integration};
 use crate::last_sessions::{self, LastSessionRecord};
@@ -199,7 +201,7 @@ pub fn run() -> Result<()> {
 
     let mut seconds_until_monitor = 60;
     let mut seconds_until_settle = SESSION_END_SETTLE_INTERVAL_SECS;
-    let mut terminal_watches = HashMap::new();
+    let mut terminal_watches: HashMap<TerminalKind, TerminalWatch> = HashMap::new();
     let terminal_exits = process::ExitWatch::new()
         .map_err(|error| {
             let _ = log_line(&format!("terminal exit watch failed to start: {error:#}"));
@@ -265,7 +267,11 @@ pub fn run() -> Result<()> {
             seconds_until_settle = SESSION_END_SETTLE_INTERVAL_SECS;
         }
         let tab_offered = crate::fresh_tab::waiting()?;
-        if (settle_tick || tab_offered)
+        let mut terminal_returning = false;
+        for watch in terminal_watches.values_mut() {
+            terminal_returning |= watch.returning();
+        }
+        if (settle_tick || tab_offered || terminal_returning)
             && let Ok(processes) = ProcessSnapshot::capture()
         {
             if settle_tick {
@@ -511,6 +517,9 @@ const SESSION_END_SETTLE_INTERVAL_SECS: u32 = 5;
 // AppleScript into a terminal that is still launching fails or opens ghost
 // tabs, so a returned terminal is given this long before its tabs come back.
 const TERMINAL_RELAUNCH_SETTLE_SECS: i64 = 5;
+// A terminal that went down is watched every second for this long, so its tabs
+// come back the moment it answers rather than at the next settle pass.
+const TERMINAL_RETURN_WATCH: Duration = Duration::from_secs(120);
 
 pub fn restore_once(mode: RestoreMode) -> Result<RestoreSummary> {
     let restore_lock = crate::commands::restore::lock()?;
@@ -692,6 +701,7 @@ fn open_restores_in(
     }
     let adapter = adapter_for(kind);
     let mut focus = FocusReturn::default();
+    let mut in_view = InViewTab::default();
     let mut to_open = to_open.into_iter();
     while let Some(session) = to_open.next() {
         let lockout = match lockout::lockout(kind) {
@@ -775,8 +785,16 @@ fn open_restores_in(
             summary.retired += 1;
             continue;
         }
+        if reopened.is_ok() {
+            in_view.opened(&session);
+        }
         let owned = reopened.and_then(|_| wait_for_restore_owner(path, &session.session_id));
         record_owner(summary, &session, owned)?;
+    }
+    if let Err(error) = in_view.give_back(adapter.as_ref(), path) {
+        log_line(&format!(
+            "could not return the tab in view to its place: {error:#}"
+        ))?;
     }
     if let Err(error) = focus.give_back(adapter.as_ref()) {
         log_line(&format!(
@@ -787,12 +805,13 @@ fn open_restores_in(
 }
 
 /// A terminal without windows types each restore into a tab of its own, with no
-/// focus to share and no Screen Time lockout, so every restore is typed at once
-/// and their owners are awaited together. A terminal that is not up yet is
-/// started, and its sessions wait for its return if it does not come up.
+/// focus to share and no Screen Time lockout. The tab in view comes back
+/// first, alone, and the rest follow it together once it has started, in the
+/// order the terminal shows them. A terminal that is not up yet is started,
+/// and its sessions wait for its return if it does not come up.
 fn open_restores_at_once(
     kind: TerminalKind,
-    to_open: Vec<SessionRecord>,
+    mut to_open: Vec<SessionRecord>,
     summary: &mut RestoreSummary,
     attempted: &mut Vec<String>,
 ) -> Result<()> {
@@ -806,13 +825,37 @@ fn open_restores_at_once(
         summary.held_reason = Some(format!("{kind} is not running"));
         return Ok(());
     }
+    let on_screen = adapter.tabs_on_screen().unwrap_or_else(|error| {
+        let _ = log_line(&format!("could not read {kind}'s tab order: {error:#}"));
+        TabsOnScreen::default()
+    });
+    to_open.sort_by_key(|session| on_screen.restore_rank(named_tab(session)));
     attempted.extend(to_open.iter().map(|session| session.session_id.clone()));
+    let (in_view, rest): (Vec<_>, Vec<_>) = to_open
+        .into_iter()
+        .partition(|session| !on_screen.restore_rank(named_tab(session)).0);
+    reopen_together(kind, &on_screen, in_view, summary, &path)?;
+    reopen_together(kind, &on_screen, rest, summary, &path)
+}
+
+fn named_tab(session: &SessionRecord) -> Option<&str> {
+    session.terminal_tab.as_ref().map(|tab| tab.id.as_str())
+}
+
+/// Types every restore at once and awaits their owners together.
+fn reopen_together(
+    kind: TerminalKind,
+    on_screen: &TabsOnScreen,
+    to_open: Vec<SessionRecord>,
+    summary: &mut RestoreSummary,
+    path: &std::path::Path,
+) -> Result<()> {
     let reopened: Vec<(SessionRecord, Result<Reopened>)> = thread::scope(|scope| {
         let typing: Vec<_> = to_open
             .into_iter()
             .map(|session| {
                 scope.spawn(move || {
-                    let reopened = open_restored_tab(adapter_for(kind).as_ref(), &session);
+                    let reopened = reopen_named(adapter_for(kind).as_ref(), on_screen, &session);
                     (session, reopened)
                 })
             })
@@ -826,22 +869,45 @@ fn open_restores_at_once(
     for (session, reopened) in reopened {
         match reopened {
             Ok(Reopened::TabClosed) => {
-                retire_closed_tab(&path, &session)?;
+                retire_closed_tab(path, &session)?;
                 log_line(&format!(
                     "retired a session whose tab was closed in {kind}: {} {}",
                     session.tool, session.session_id
                 ))?;
                 summary.retired += 1;
             }
+            Ok(Reopened::ByTerminal) => {
+                log_line(&format!(
+                    "{kind} resumes it in its tab itself: {} {}",
+                    session.tool, session.session_id
+                ))?;
+                awaiting.push(session);
+            }
             Ok(Reopened::InATab) => awaiting.push(session),
             Err(error) => record_owner(summary, &session, Err(error))?,
         }
     }
     for session in awaiting {
-        let owned = wait_for_restore_owner(&path, &session.session_id);
+        let owned = wait_for_restore_owner(path, &session.session_id);
         record_owner(summary, &session, owned)?;
     }
     Ok(())
+}
+
+// A tab the terminal still shows after it restarts may already be resuming its
+// session on its own, and typing the resume as well would start it twice.
+fn reopen_named(
+    adapter: &dyn TerminalAdapter,
+    on_screen: &TabsOnScreen,
+    session: &SessionRecord,
+) -> Result<Reopened> {
+    if let Some(tab) = named_tab(session)
+        && on_screen.shows(tab)
+        && adapter.resumes_itself(tab, &session.session_id)?
+    {
+        return Ok(Reopened::ByTerminal);
+    }
+    open_restored_tab(adapter, session)
 }
 
 fn display_name(session: &SessionRecord) -> String {
@@ -909,6 +975,75 @@ fn record_owner(
     Ok(())
 }
 
+/// The tab that was in view, which a restore pass opens first, and how many of
+/// the tabs it opens after it stood before it. Once the pass has opened them,
+/// the tab goes back to its place and is selected, as it was.
+#[derive(Default)]
+enum InViewTab {
+    #[default]
+    BeforeFirstTab,
+    NotFirst,
+    Opened {
+        session_id: String,
+        position: (u32, u32),
+        opened_after: usize,
+        stood_before: usize,
+    },
+}
+
+impl InViewTab {
+    fn opened(&mut self, session: &SessionRecord) {
+        match self {
+            Self::BeforeFirstTab => {
+                *self = match session.tab_position.filter(|_| session.tab_in_view) {
+                    Some(position) => Self::Opened {
+                        session_id: session.session_id.clone(),
+                        position,
+                        opened_after: 0,
+                        stood_before: 0,
+                    },
+                    None => Self::NotFirst,
+                };
+            }
+            Self::NotFirst => {}
+            Self::Opened {
+                position,
+                opened_after,
+                stood_before,
+                ..
+            } => {
+                *opened_after += 1;
+                if session.tab_position.is_some_and(|tab| tab < *position) {
+                    *stood_before += 1;
+                }
+            }
+        }
+    }
+
+    fn give_back(self, adapter: &dyn TerminalAdapter, path: &std::path::Path) -> Result<()> {
+        let Self::Opened {
+            session_id,
+            opened_after,
+            stood_before,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        if opened_after == 0 {
+            return Ok(());
+        }
+        let processes = ProcessSnapshot::capture()?;
+        let tty = sessions::read_sessions(path)?
+            .into_iter()
+            .find(|session| session.session_id == session_id)
+            .and_then(|session| session.shell_pid)
+            .and_then(|shell| processes.tty(shell).map(str::to_string))
+            .context("the tab in view has no terminal to find it by")?;
+        adapter.return_in_view_tab(&tty, stood_before)
+    }
+}
+
 /// The focus before a restore pass's first tab, given back after its last.
 #[derive(Default)]
 enum FocusReturn {
@@ -961,6 +1096,8 @@ fn terminal_executable(
 #[derive(Debug, PartialEq, Eq)]
 enum Reopened {
     InATab,
+    /// The terminal starts it in its tab again on its own.
+    ByTerminal,
     TabClosed,
 }
 
@@ -1302,6 +1439,8 @@ struct TerminalWatch {
     current: Option<chrono::NaiveDateTime>,
     pending: Option<chrono::NaiveDateTime>,
     returned: Option<ReturnedTerminal>,
+    instance_pid: Option<i32>,
+    down_since: Option<std::time::Instant>,
 }
 
 #[derive(Debug)]
@@ -1339,6 +1478,24 @@ impl TerminalWatch {
             return None;
         }
         self.pending.take()
+    }
+
+    /// Whether the instance last seen has gone, recently enough that its return
+    /// is watched for every second rather than at the next settle pass. Asking
+    /// the kernel about one pid costs nothing like a process listing, which a
+    /// pass takes only while the terminal is down.
+    fn returning(&mut self) -> bool {
+        let Some(pid) = self.instance_pid else {
+            return false;
+        };
+        if process::pid_is_alive(pid) {
+            self.down_since = None;
+            return false;
+        }
+        self.down_since
+            .get_or_insert_with(std::time::Instant::now)
+            .elapsed()
+            < TERMINAL_RETURN_WATCH
     }
 
     // Tabs of the previous instance can take several seconds to die after it
@@ -1478,6 +1635,7 @@ fn terminal_returned_with_victims(
     let mut found = false;
     for terminal in terminals {
         let watch = watches.entry(terminal).or_default();
+        watch.instance_pid = processes.instance_pid(terminal.process_name());
         if let Some(started_at) = watch.relaunched(
             &processes.instance_starts(terminal.process_name()),
             now.naive_utc(),
@@ -1701,8 +1859,9 @@ fn ends_its_record_on_every_exit(session: &SessionRecord) -> bool {
         }
 }
 
-// The terminal's tab order, recorded on each live session so a restore can
-// reopen its tabs in the order they had.
+// The terminal's tab order and the tab in view, recorded on each live session
+// so a restore can open the tab in view first and the rest in the order they
+// had.
 fn record_tab_positions(processes: &ProcessSnapshot) -> Result<()> {
     let Ok(terminal) = configured_terminal() else {
         return Ok(());
@@ -1716,9 +1875,9 @@ fn record_tab_positions(processes: &ProcessSnapshot) -> Result<()> {
     let Ok(positions) = adapter_for(terminal).tab_positions() else {
         return Ok(());
     };
-    let by_tty: HashMap<String, (u32, u32)> = positions
+    let by_tty: HashMap<String, ((u32, u32), bool)> = positions
         .into_iter()
-        .map(|(position, tty)| (tty, position))
+        .map(|place| (place.tty, (place.position, place.in_view)))
         .collect();
     let observed = |session: &SessionRecord| {
         (session.state == SessionState::Active && session_is_alive(session, processes))
@@ -1728,14 +1887,17 @@ fn record_tab_positions(processes: &ProcessSnapshot) -> Result<()> {
     };
     let path = paths::sessions_file()?;
     if !sessions::read_sessions(&path)?.iter().any(|session| {
-        observed(session).is_some_and(|position| session.tab_position != Some(position))
+        observed(session).is_some_and(|(position, in_view)| {
+            session.tab_position != Some(position) || session.tab_in_view != in_view
+        })
     }) {
         return Ok(());
     }
     sessions::with_sessions_mut(&path, |sessions| {
         for session in sessions.iter_mut() {
-            if let Some(position) = observed(session) {
+            if let Some((position, in_view)) = observed(session) {
                 session.tab_position = Some(position);
+                session.tab_in_view = in_view;
             }
         }
         Ok(())
@@ -2044,10 +2206,14 @@ pub(crate) fn resume_command(session: &SessionRecord) -> String {
         .replace("{command}", &command.join(" "))
 }
 
-/// Where a session's tab sat among the terminal's tabs; sessions never
-/// observed in a tab follow the rest in their existing order.
-pub(crate) fn tab_order(session: &SessionRecord) -> (u32, u32) {
-    session.tab_position.unwrap_or((u32::MAX, u32::MAX))
+/// The tab that was in view first, then where each session's tab sat among the
+/// terminal's tabs; sessions never observed in a tab follow the rest in their
+/// existing order.
+pub(crate) fn tab_order(session: &SessionRecord) -> (bool, (u32, u32)) {
+    (
+        !session.tab_in_view,
+        session.tab_position.unwrap_or((u32::MAX, u32::MAX)),
+    )
 }
 
 #[cfg(test)]
@@ -2094,27 +2260,32 @@ mod tests {
         );
     }
 
+    fn placed(id: &str, position: Option<(u32, u32)>, in_view: bool) -> SessionRecord {
+        let mut session = sample(crate::tool("claude"), id);
+        session.tab_position = position;
+        session.tab_in_view = in_view;
+        session
+    }
+
     #[test]
-    fn tabs_reopen_in_their_recorded_order_with_unplaced_ones_last() {
+    fn the_tab_in_view_reopens_first_and_the_rest_in_their_recorded_order() {
         let mut sessions: Vec<SessionRecord> = [
-            ("unplaced-a", None),
-            ("second-window", Some((2, 1))),
-            ("tab-3", Some((1, 3))),
-            ("unplaced-b", None),
-            ("tab-1", Some((1, 1))),
+            ("unplaced-a", None, false),
+            ("second-window", Some((2, 1)), false),
+            ("tab-3", Some((1, 3)), false),
+            ("in-view", Some((1, 2)), true),
+            ("unplaced-b", None, false),
+            ("tab-1", Some((1, 1)), false),
         ]
         .into_iter()
-        .map(|(id, position)| {
-            let mut session = sample(crate::tool("claude"), id);
-            session.tab_position = position;
-            session
-        })
+        .map(|(id, position, in_view)| placed(id, position, in_view))
         .collect();
         sessions.sort_by_key(tab_order);
         let order: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
         assert_eq!(
             order,
             [
+                "in-view",
                 "tab-1",
                 "tab-3",
                 "second-window",
@@ -2122,6 +2293,60 @@ mod tests {
                 "unplaced-b"
             ]
         );
+    }
+
+    /// The tab in view opened first, so it moves right past each tab opened
+    /// after it that stood before it, and is selected again.
+    #[test]
+    fn the_tab_in_view_counts_the_tabs_opened_after_it_that_stood_before_it() {
+        let mut in_view = InViewTab::default();
+        for session in [
+            placed("in-view", Some((1, 3)), true),
+            placed("tab-1", Some((1, 1)), false),
+            placed("tab-2", Some((1, 2)), false),
+            placed("tab-4", Some((1, 4)), false),
+            placed("unplaced", None, false),
+        ] {
+            in_view.opened(&session);
+        }
+        let InViewTab::Opened {
+            session_id,
+            opened_after,
+            stood_before,
+            ..
+        } = in_view
+        else {
+            panic!("the tab in view was opened first");
+        };
+        assert_eq!(session_id, "in-view");
+        assert_eq!(opened_after, 4);
+        assert_eq!(stood_before, 2);
+    }
+
+    #[test]
+    fn a_pass_whose_first_tab_was_not_in_view_moves_no_tab() {
+        let mut in_view = InViewTab::default();
+        in_view.opened(&placed("tab-1", Some((1, 1)), false));
+        in_view.opened(&placed("in-view-but-late", Some((1, 2)), true));
+        assert!(matches!(in_view, InViewTab::NotFirst));
+    }
+
+    #[test]
+    fn a_terminal_is_watched_closely_only_while_its_instance_is_gone() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = i32::try_from(child.id()).unwrap();
+        child.wait().unwrap();
+        let mut watch = TerminalWatch {
+            instance_pid: Some(i32::try_from(std::process::id()).unwrap()),
+            ..TerminalWatch::default()
+        };
+        assert!(!watch.returning());
+        watch.instance_pid = Some(gone);
+        assert!(watch.returning());
+        watch.down_since = std::time::Instant::now().checked_sub(TERMINAL_RETURN_WATCH);
+        assert!(!watch.returning());
+        watch.instance_pid = None;
+        assert!(!watch.returning());
     }
 
     #[test]
