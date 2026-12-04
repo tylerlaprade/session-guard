@@ -16,6 +16,7 @@ mod scan;
 mod screen;
 mod sessions;
 mod transcripts;
+mod workspaces;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};

@@ -85,6 +85,15 @@ began to be kept gets its start folder from the tool's working folder at the
 daemon's once-a-minute check. A session whose folder is gone altogether is
 dropped, and the daemon log names it.
 
+[cw](https://github.com/tylerlaprade/cw) gives each agent session its own git
+worktree and removes it when the session ends with nothing unlanded, so a
+session that died can come back to a folder that is gone. When `cw` is
+installed at `~/.cargo/bin/cw`, a restore first runs `cw restore` on each of
+those folders in turn, and the session resumes in the first one cw makes again.
+A folder cw has no record of is dropped as before. cw can take a while when it
+waits for a build to release its folder, so after a minute the daemon stops it
+and keeps the session for its next pass, where cw finishes the job.
+
 OpenCode has no shell-command hooks. OpenCode 2 runs sessions on a shared
 background server, which cannot tell which tab shows a session, so
 session-guard installs a TUI plugin at

@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -562,6 +562,10 @@ pub fn restore_once(mode: RestoreMode) -> Result<RestoreSummary> {
     // exclusive sessions lock stall hook-driven register/deregister (codex
     // kills its SessionEnd hook after one second).
     let processes = ProcessSnapshot::capture()?;
+    let awaiting_workspace = match crate::workspaces::cw() {
+        Some(cw) => rebuild_missing_workspaces(&cw, &sessions::read_sessions(&path)?, &processes)?,
+        None => HashSet::new(),
+    };
     let terminal = configured_terminal().ok();
     let last_sessions_path = paths::last_sessions_file()?;
 
@@ -610,6 +614,11 @@ pub fn restore_once(mode: RestoreMode) -> Result<RestoreSummary> {
 
             if let Some(launched_in) = launch_directory(&session) {
                 session.directory = launched_in;
+            }
+
+            if !session.directory.is_dir() && awaiting_workspace.contains(&session.session_id) {
+                alive_kept.push(session);
+                continue;
             }
 
             if !session.directory.is_dir() {
@@ -2409,6 +2418,12 @@ fn backfill_registration(session: &mut SessionRecord) {
 /// that, where its transcript began. A folder moved or deleted since gives way
 /// to the next one that still exists.
 fn launch_directory(session: &SessionRecord) -> Option<PathBuf> {
+    started_in(session)
+        .into_iter()
+        .find(|directory| directory.is_dir())
+}
+
+fn started_in(session: &SessionRecord) -> Vec<PathBuf> {
     let transcript_start = session.transcript_path.as_ref().and_then(|transcript| {
         transcripts::read_metadata(transcript, session.tool)
             .ok()
@@ -2420,7 +2435,57 @@ fn launch_directory(session: &SessionRecord) -> Option<PathBuf> {
         .clone()
         .into_iter()
         .chain(transcript_start)
-        .find(|directory| directory.is_dir())
+        .collect()
+}
+
+/// cw removes a session's workspace when it ends with nothing unlanded, so a
+/// session that died can come back to a folder that is gone. Before a pass
+/// would prune it for that, cw makes the workspace again where it was. This
+/// runs outside the sessions lock, because making a worktree takes seconds and
+/// hooks wait on that lock. Returns the sessions to keep for a later pass,
+/// because cw ran out of time.
+fn rebuild_missing_workspaces(
+    cw: &Path,
+    records: &[SessionRecord],
+    processes: &ProcessSnapshot,
+) -> Result<HashSet<String>> {
+    let mut awaiting = HashSet::new();
+    for record in records {
+        if record.state == SessionState::Ending
+            || session_is_alive(record, processes)
+            || scan::is_unused_spare(record.tool, &record.session_id)
+        {
+            continue;
+        }
+        let mut folders = started_in(record);
+        folders.push(record.directory.clone());
+        folders.dedup();
+        if folders.iter().any(|folder| folder.is_dir()) {
+            continue;
+        }
+        match crate::workspaces::rebuild(cw, &folders) {
+            crate::workspaces::Rebuild::Rebuilt(folder) => log_line(&format!(
+                "made the cw workspace of {} {} again at {}",
+                record.tool,
+                record.session_id,
+                folder.display()
+            ))?,
+            crate::workspaces::Rebuild::Retry => {
+                log_line(&format!(
+                    "cw ran out of time making the workspace of {} {}; trying again next pass",
+                    record.tool, record.session_id
+                ))?;
+                awaiting.insert(record.session_id.clone());
+            }
+            crate::workspaces::Rebuild::NotRebuilt(refusals) => log_line(&format!(
+                "no cw workspace to make for {} {}: {}",
+                record.tool,
+                record.session_id,
+                refusals.join("; ")
+            ))?,
+        }
+    }
+    Ok(awaiting)
 }
 
 /// A harness writes its transcript on the first message, and its resume
@@ -2572,6 +2637,54 @@ mod tests {
         assert_eq!(restored_process(&editor, typed_at), None);
         started.kill().unwrap();
         started.wait().unwrap();
+    }
+
+    #[test]
+    fn a_dead_session_whose_workspace_is_gone_gets_it_back_before_its_restore() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let cw = home.path().join("cw");
+        std::fs::write(
+            &cw,
+            "#!/bin/sh\ncase \"$2\" in *known*) mkdir -p \"$2\" ;; *) exit 1 ;; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&cw, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dead = |id: &str, folder: &str| {
+            let mut record = sample(crate::tool("claude"), id);
+            record.directory = home.path().join(folder);
+            record
+        };
+        let mut living = dead("living", "living-known");
+        living.pid = Some(std::process::id().cast_signed());
+        living.pid_started_at = crate::process::process_start_identity(living.pid.unwrap()).ok();
+        let mut ending = dead("ending", "ending-known");
+        ending.state = SessionState::Ending;
+        let processes = ProcessSnapshot::capture().unwrap();
+
+        let awaiting = rebuild_missing_workspaces(
+            &cw,
+            &[
+                dead("known", "hub-known"),
+                dead("stranger", "hub-stranger"),
+                living,
+                ending,
+            ],
+            &processes,
+        )
+        .unwrap();
+
+        assert!(home.path().join("hub-known").is_dir());
+        assert!(!home.path().join("hub-stranger").exists());
+        assert!(
+            !home.path().join("living-known").exists(),
+            "a live session is left alone"
+        );
+        assert!(
+            !home.path().join("ending-known").exists(),
+            "an ending session is left alone"
+        );
+        assert!(awaiting.is_empty());
     }
 
     #[test]
