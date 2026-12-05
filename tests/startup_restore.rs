@@ -126,7 +126,7 @@ elif "is running" in script:
     print("true")
 elif "working directory of focused terminal" in script:
     print("/tmp")
-else:
+elif "initialInput" in script:
     directory, typed = sys.argv[sys.argv.index("-e") + 2:][:2]
     child = subprocess.Popen(["/bin/sh", "-c", typed], cwd=directory,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
