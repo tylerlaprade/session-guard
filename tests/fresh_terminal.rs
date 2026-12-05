@@ -224,7 +224,8 @@ impl Terminal {
     }
 
     fn until(&mut self, text: &str) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // A shared CI runner can take several seconds to start a login zsh.
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !self.output.contains(text) {
             let mut buffer = [0; 4096];
             if let Ok(count) = self.master.as_mut().unwrap().read(&mut buffer) {
