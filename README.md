@@ -228,11 +228,15 @@ A tool can also die alone, killed for memory or crashed, while its tab stays
 open. The daemon watches every live tool's process through the kernel (kqueue's
 process exit notice, which reports the exit status of a process it did not
 start), so it learns of the death the moment it happens. When the tool was
-killed by a signal that only memory pressure, a crash, or `kill -9` sends (KILL,
-SEGV, BUS, ABRT, ILL, FPE, TRAP, SYS) and its shell is back at its prompt within
-two seconds, the daemon types the session's restore into that shell's own tab,
-found by its tty, with the same continuation and lost-message handling as any
-restore. A closed tab's SIGHUP, and SIGINT and SIGTERM, are stops. Typing into
+killed by a signal only a crash sends (SEGV, BUS, ABRT, ILL, FPE, TRAP, SYS), or
+by a SIGKILL that macOS itself sent to reclaim memory, and its shell is back at
+its prompt within two seconds, the daemon types the session's restore into that
+shell's own tab, found by its tty, with the same continuation and lost-message
+handling as any restore. macOS logs each kill it makes for memory, naming the
+pid, so the daemon reads its unified log for that pid. A `kill -9` it did not
+log came from someone, such as a lead stopping a runaway session, and ends the
+session as an exit would. A closed tab's SIGHUP, and SIGINT and SIGTERM, are
+stops. Typing into
 a tab needs Ghostty's scripting or Rex's `send`. Under critical memory
 pressure, or for a tool whose death the watch missed, the settle pass does the
 same once the ten-second grace has passed, for every tool whose clean exit
