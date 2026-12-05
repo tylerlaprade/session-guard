@@ -358,6 +358,12 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
     },
+    /// End the session whose tool runs as PID as an exit would, before you
+    /// kill it on purpose; otherwise a `kill -9` reads as a crash and the
+    /// session is brought back.
+    Forget {
+        pid: i32,
+    },
     #[command(hide = true)]
     Deregister {
         #[arg(long)]
@@ -411,6 +417,7 @@ fn main() -> Result<()> {
             directory,
             name,
         } => commands::register::run(tool, session_id, pid, shell_pid, directory, name),
+        Command::Forget { pid } => commands::deregister::forget(pid),
         Command::Deregister { session_id } => commands::deregister::run(session_id),
         Command::Restore { all } => commands::restore::run(all),
         Command::Lockout { wait } => lockout::run(wait),

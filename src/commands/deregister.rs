@@ -42,6 +42,23 @@ pub fn run(session_id: Option<String>) -> Result<()> {
     remember_and_deregister(&sessions_path, &paths::last_sessions_file()?, &record)
 }
 
+/// Ends the session whose tool runs as `pid` as an exit would, for someone
+/// about to kill it on purpose: the crash watch then leaves its SIGKILL alone.
+pub fn forget(pid: i32) -> Result<()> {
+    let sessions_path = paths::sessions_file()?;
+    sessions::repair_if_corrupt(&sessions_path)?;
+    let record = sessions::read_sessions(&sessions_path)?
+        .into_iter()
+        .find(|session| session.pid == Some(pid))
+        .with_context(|| format!("no session session-guard tracks runs as pid {pid}"))?;
+    remember_and_deregister(&sessions_path, &paths::last_sessions_file()?, &record)?;
+    println!(
+        "{} {} will not be brought back",
+        record.tool, record.session_id
+    );
+    Ok(())
+}
+
 // A SessionEnd says the session id is finished, not why. Tools fire it for an
 // in-tab quit, for a tab closed with the tool inside, and while the terminal
 // itself is going down — and at that instant the tab's shell can be alive or

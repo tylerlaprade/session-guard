@@ -1515,7 +1515,8 @@ fn adopt(path: &std::path::Path, session_id: &str, tool: i32) -> Result<()> {
 
 /// The signal a tool was killed by, when it is one only memory pressure, a
 /// crash or `kill -9` sends. A closed tab's SIGHUP, and SIGINT and SIGTERM,
-/// are stops. A SIGKILL is a crash only when macOS killed the tool for memory.
+/// are stops. Someone about to kill a session on purpose runs `session-guard
+/// forget` first, so its SIGKILL finds no live record to bring back.
 fn killed_by(status: std::process::ExitStatus) -> Option<i32> {
     use std::os::unix::process::ExitStatusExt;
     status.signal().filter(|signal| {
@@ -1531,38 +1532,6 @@ fn killed_by(status: std::process::ExitStatus) -> Option<i32> {
         ]
         .contains(signal)
     })
-}
-
-/// Whether macOS killed `pid` for memory. The kernel logs each such kill by
-/// pid before it sends the SIGKILL. A SIGKILL it did not log came from
-/// someone, such as a lead stopping a runaway session, and is not undone.
-fn killed_for_memory(pid: i32, died: chrono::DateTime<chrono::Local>) -> bool {
-    let start = (died - chrono::Duration::seconds(10))
-        .format("%Y-%m-%d %H:%M:%S")
-        .to_string();
-    let mut log = std::process::Command::new("/usr/bin/log");
-    log.args([
-        "show",
-        "--style",
-        "compact",
-        "--start",
-        &start,
-        "--predicate",
-        r#"sender == "kernel" AND category == "memorystatus" AND eventMessage BEGINSWITH "memorystatus: killing""#,
-    ]);
-    crate::adapters::run_capture_timeout(
-        &mut log,
-        "reading macOS's memory kills",
-        Duration::from_secs(20),
-    )
-    .is_ok_and(|kills| kills.lines().any(|line| names_memory_kill_of(line, pid)))
-}
-
-/// The kernel names a memory kill's pid as `pid N [name]`, or as `name [N]
-/// due to` for an idle process.
-fn names_memory_kill_of(line: &str, pid: i32) -> bool {
-    line.contains("memorystatus: killing")
-        && (line.contains(&format!(" pid {pid} [")) || line.contains(&format!(" [{pid}] due to ")))
 }
 
 /// Every live tool's process, watched through the kernel, so a tool killed in
@@ -1614,7 +1583,6 @@ impl ToolWatch {
 // types the tool back once the pressure eases.
 fn reopen_killed_tool(pid: i32, status: i32) -> Result<()> {
     use std::os::unix::process::ExitStatusExt;
-    let died = chrono::Local::now();
     let Some(signal) = killed_by(std::process::ExitStatus::from_raw(status)) else {
         return Ok(());
     };
@@ -1625,21 +1593,6 @@ fn reopen_killed_tool(pid: i32, status: i32) -> Result<()> {
     else {
         return Ok(());
     };
-    if signal == libc::SIGKILL && !killed_for_memory(pid, died) {
-        sessions::with_sessions_mut(&path, |sessions| {
-            if let Some(record) = sessions
-                .iter_mut()
-                .find(|record| record.session_id == session.session_id)
-            {
-                record.mark_ending();
-            }
-            Ok(())
-        })?;
-        return log_line(&format!(
-            "{} {} killed by signal {signal}, and not by macOS for memory: ended like an exit",
-            session.tool, session.session_id
-        ));
-    }
     let Some(kind) = terminal_of(&session, configured_terminal().ok()) else {
         return Ok(());
     };
@@ -1658,7 +1611,10 @@ fn reopen_killed_tool(pid: i32, status: i32) -> Result<()> {
             break tty;
         }
         if Instant::now() >= deadline {
-            return Ok(());
+            return log_line(&format!(
+                "{} {} killed by signal {signal}: its shell is not back at its prompt, so a later pass restores it",
+                session.tool, session.session_id
+            ));
         }
         thread::sleep(Duration::from_millis(100));
     };
@@ -2737,32 +2693,6 @@ mod tests {
             "an ending session is left alone"
         );
         assert!(awaiting.is_empty());
-    }
-
-    #[test]
-    fn a_memory_kill_is_read_from_the_kernels_own_line_for_that_pid() {
-        let specific = "2026-12-04 15:47:53.148 Df kernel[0:8f2139] [com.apple.xnu:memorystatus] memorystatus: killing_specific_process pid 72556 [spotlightknowledged.updater] (per-process-limit 0 178s rf:- type:daemon) 38465KB - memorystatus_available_pages: 624993";
-        let idle = "2026-12-04 13:35:55.194 Df kernel[0:7ba] [com.apple.xnu:memorystatus] memorystatus: killing (idle) NetworkExtensionSubscriber [16521] due to idle-exit (9)";
-        assert!(names_memory_kill_of(specific, 72556));
-        assert!(names_memory_kill_of(idle, 16521));
-        assert!(!names_memory_kill_of(specific, 7255));
-        assert!(!names_memory_kill_of(idle, 1652));
-        assert!(!names_memory_kill_of(
-            "memorystatus: something else pid 72556 [x]",
-            72556
-        ));
-    }
-
-    #[test]
-    fn a_kill_9_nobody_logged_as_a_memory_kill_is_deliberate() {
-        let mut stopped = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let pid = i32::try_from(stopped.id()).unwrap();
-        stopped.kill().unwrap();
-        stopped.wait().unwrap();
-        assert!(!killed_for_memory(pid, chrono::Local::now()));
     }
 
     #[test]

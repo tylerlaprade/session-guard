@@ -7,7 +7,8 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const SESSION: &str = "5b0c6b1e-0d7a-4c43-9d2e-6f1d2a3b4c5d";
+const FORGOTTEN: &str = "5b0c6b1e-0d7a-4c43-9d2e-6f1d2a3b4c5d";
+const CRASHED: &str = "8e2f4a10-3c6d-4b7e-a1f2-0d9c8b7a6e5f";
 
 struct Stopped(std::process::Child);
 
@@ -30,8 +31,27 @@ fn wait_for(what: &str, log: &dyn Fn() -> String, mut done: impl FnMut() -> bool
     }
 }
 
+fn register(root: &std::path::Path, session: &str, pid: u32) {
+    let registered = Command::new(env!("CARGO_BIN_EXE_session-guard"))
+        .args([
+            "register",
+            "--tool",
+            "claude",
+            "--session-id",
+            session,
+            "--pid",
+        ])
+        .arg(pid.to_string())
+        .arg("--directory")
+        .arg(root)
+        .env("HOME", root)
+        .status()
+        .unwrap();
+    assert!(registered.success());
+}
+
 #[test]
-fn a_kill_9_macos_did_not_log_as_a_memory_kill_ends_the_session_like_an_exit() {
+fn a_kill_9_reads_as_a_crash_unless_the_session_was_forgotten_first() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path();
     let config = root.join(".config/session-guard");
@@ -40,30 +60,17 @@ fn a_kill_9_macos_did_not_log_as_a_memory_kill_ends_the_session_like_an_exit() {
     fs::create_dir(&bin).unwrap();
     fs::write(config.join("terminal"), "ghostty\n").unwrap();
     // The daemon follows Screen Time's lockouts through `log stream`; none is
-    // reported here. Its memory-kill check runs /usr/bin/log by full path.
+    // reported here.
     fs::write(
         bin.join("log"),
         "#!/bin/sh\n[ \"$1\" = stream ] && exec sleep 60\nexit 0\n",
     )
     .unwrap();
     fs::set_permissions(bin.join("log"), fs::Permissions::from_mode(0o755)).unwrap();
-    let mut tool = Command::new(common::example("alacritty")).spawn().unwrap();
-    let registered = Command::new(env!("CARGO_BIN_EXE_session-guard"))
-        .args([
-            "register",
-            "--tool",
-            "claude",
-            "--session-id",
-            SESSION,
-            "--pid",
-        ])
-        .arg(tool.id().to_string())
-        .arg("--directory")
-        .arg(root)
-        .env("HOME", root)
-        .status()
-        .unwrap();
-    assert!(registered.success());
+    let mut forgotten = Command::new(common::example("alacritty")).spawn().unwrap();
+    let mut crashed = Command::new(common::example("alacritty")).spawn().unwrap();
+    register(root, FORGOTTEN, forgotten.id());
+    register(root, CRASHED, crashed.id());
     let _daemon = Stopped(
         Command::new(env!("CARGO_BIN_EXE_session-guard"))
             .arg("daemon")
@@ -92,26 +99,39 @@ fn a_kill_9_macos_did_not_log_as_a_memory_kill_ends_the_session_like_an_exit() {
             .unwrap(),
     );
     let daemon_log = || fs::read_to_string(config.join("daemon.log")).unwrap_or_default();
-    wait_for("the daemon to watch the tool", &daemon_log, || {
-        daemon_log().contains("watching 1 live tools for a kill")
+    wait_for("the daemon to watch both tools", &daemon_log, || {
+        daemon_log().contains("watching 2 live tools for a kill")
     });
 
-    tool.kill().unwrap();
-    tool.wait().unwrap();
-    wait_for("the kill to be judged", &daemon_log, || {
-        daemon_log().contains("and not by macOS for memory: ended like an exit")
+    let forget = Command::new(env!("CARGO_BIN_EXE_session-guard"))
+        .arg("forget")
+        .arg(forgotten.id().to_string())
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(
+        forget.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forget.stderr)
+    );
+    forgotten.kill().unwrap();
+    forgotten.wait().unwrap();
+    crashed.kill().unwrap();
+    crashed.wait().unwrap();
+    // The watch handles exits in the order they come, so once the second kill
+    // is judged, the first has been too.
+    wait_for("the unmarked kill to be judged", &daemon_log, || {
+        daemon_log().contains(&format!("claude {CRASHED} killed by signal 9"))
     });
 
+    assert!(!daemon_log().contains(FORGOTTEN), "{}", daemon_log());
     let records: Value =
         serde_json::from_slice(&fs::read(config.join("active-sessions.json")).unwrap()).unwrap();
-    let record = records
+    let ids: Vec<&str> = records
         .as_array()
         .unwrap()
         .iter()
-        .find(|record| record["session_id"] == SESSION);
-    assert!(
-        record.is_none_or(|record| record["state"] == "ending"),
-        "{records}"
-    );
-    assert!(!daemon_log().contains("typed back into its tab"));
+        .map(|record| record["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [CRASHED], "{records}");
 }
