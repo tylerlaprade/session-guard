@@ -1593,11 +1593,20 @@ fn reopen_killed_tool(pid: i32, status: i32) -> Result<()> {
     else {
         return Ok(());
     };
-    let Some(kind) = terminal_of(&session, configured_terminal().ok()) else {
-        return Ok(());
+    let left_for_later = |reason: &str| {
+        log_line(&format!(
+            "{} {} killed by signal {signal}: {reason}, so a later pass restores it",
+            session.tool, session.session_id
+        ))
     };
-    if process::memory_pressure_is_critical() || lockout::lockout(kind) != Lockout::Clear {
-        return Ok(());
+    let Some(kind) = terminal_of(&session, configured_terminal().ok()) else {
+        return left_for_later("its terminal is not known");
+    };
+    if process::memory_pressure_is_critical() {
+        return left_for_later("memory pressure is critical");
+    }
+    if lockout::lockout(kind) != Lockout::Clear {
+        return left_for_later("its terminal cannot take a tab yet");
     }
     let deadline = Instant::now() + SHELL_PROMPT_WAIT;
     let tty = loop {
@@ -1611,10 +1620,7 @@ fn reopen_killed_tool(pid: i32, status: i32) -> Result<()> {
             break tty;
         }
         if Instant::now() >= deadline {
-            return log_line(&format!(
-                "{} {} killed by signal {signal}: its shell is not back at its prompt, so a later pass restores it",
-                session.tool, session.session_id
-            ));
+            return left_for_later("its shell is not back at its prompt");
         }
         thread::sleep(Duration::from_millis(100));
     };
