@@ -568,7 +568,9 @@ pub fn restore_once(mode: RestoreMode) -> Result<RestoreSummary> {
     let processes = ProcessSnapshot::capture()?;
     let listed = process::list_processes()?;
     let awaiting_workspace = match crate::workspaces::cw() {
-        Some(cw) => rebuild_missing_workspaces(&cw, &sessions::read_sessions(&path)?, &processes)?,
+        Some(cw) => {
+            rebuild_missing_workspaces(&cw, &sessions::read_sessions(&path)?, &processes, log_line)?
+        }
         None => HashSet::new(),
     };
     let terminal = configured_terminal().ok();
@@ -2524,6 +2526,7 @@ fn rebuild_missing_workspaces(
     cw: &Path,
     records: &[SessionRecord],
     processes: &ProcessSnapshot,
+    mut log: impl FnMut(&str) -> Result<()>,
 ) -> Result<HashSet<String>> {
     let mut awaiting = HashSet::new();
     for record in records {
@@ -2540,20 +2543,20 @@ fn rebuild_missing_workspaces(
             continue;
         }
         match crate::workspaces::rebuild(cw, &folders) {
-            crate::workspaces::Rebuild::Rebuilt(folder) => log_line(&format!(
+            crate::workspaces::Rebuild::Rebuilt(folder) => log(&format!(
                 "made the cw workspace of {} {} again at {}",
                 record.tool,
                 record.session_id,
                 folder.display()
             ))?,
             crate::workspaces::Rebuild::Retry => {
-                log_line(&format!(
+                log(&format!(
                     "cw ran out of time making the workspace of {} {}; trying again next pass",
                     record.tool, record.session_id
                 ))?;
                 awaiting.insert(record.session_id.clone());
             }
-            crate::workspaces::Rebuild::NotRebuilt(refusals) => log_line(&format!(
+            crate::workspaces::Rebuild::NotRebuilt(refusals) => log(&format!(
                 "no cw workspace to make for {} {}: {}",
                 record.tool,
                 record.session_id,
@@ -2792,6 +2795,7 @@ mod tests {
         let mut ending = dead("ending", "ending-known");
         ending.state = SessionState::Ending;
         let processes = ProcessSnapshot::capture().unwrap();
+        let mut logged = Vec::new();
 
         let awaiting = rebuild_missing_workspaces(
             &cw,
@@ -2802,9 +2806,26 @@ mod tests {
                 ending,
             ],
             &processes,
+            |line| {
+                logged.push(line.to_string());
+                Ok(())
+            },
         )
         .unwrap();
 
+        assert_eq!(
+            logged,
+            [
+                format!(
+                    "made the cw workspace of claude known again at {}",
+                    home.path().join("hub-known").display()
+                ),
+                format!(
+                    "no cw workspace to make for claude stranger: {}: exit status: 1: ",
+                    home.path().join("hub-stranger").display()
+                ),
+            ]
+        );
         assert!(home.path().join("hub-known").is_dir());
         assert!(!home.path().join("hub-stranger").exists());
         assert!(
