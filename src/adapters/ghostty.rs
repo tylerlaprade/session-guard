@@ -66,9 +66,9 @@ impl TerminalAdapter for Ghostty {
         command: &str,
         selection: Selection,
         _beside: Option<&super::TerminalTab>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         if crate::fresh_tab::fill(directory, command)? {
-            return Ok(());
+            return Ok(None);
         }
         if !self.is_running() {
             self.launch()?;
@@ -89,7 +89,7 @@ impl TerminalAdapter for Ghostty {
         // never starts cannot register the restored session's owner, so the
         // restore's owner check fails it and the session stays recoverable.
         let reply = super::run_capture_timeout(&mut osa, "opening Ghostty tab", OPEN_TAB_TIMEOUT)?;
-        self.remember_window(&reply)
+        self.remember_window(&reply).map(|()| None)
     }
 
     fn is_running(&self) -> bool {

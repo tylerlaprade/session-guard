@@ -13,12 +13,12 @@ impl TerminalAdapter for Alacritty {
         command: &str,
         _selection: Selection,
         _beside: Option<&super::TerminalTab>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let mut process = Command::new("alacritty");
         process.arg("--working-directory");
         process.arg(directory);
         process.args(["-e", "sh", "-lc", command]);
-        run_checked(process, "opening Alacritty window")
+        run_checked(process, "opening Alacritty window").map(|()| None)
     }
 
     fn is_running(&self) -> bool {

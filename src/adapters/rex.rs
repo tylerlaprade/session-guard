@@ -143,15 +143,15 @@ fn new_tab_block(reply: &str) -> Result<String> {
 }
 
 /// Opens a tab running `command` beside the block `beside` names, in the Rex
-/// session holding that block. A block Rex did not bring back reopens in the
-/// Rex session that held it if Rex still has that session, and otherwise the
-/// tab gets a Rex session of its own.
+/// session holding that block, and returns the tab's block. A block Rex did
+/// not bring back reopens in the Rex session that held it if Rex still has
+/// that session, and otherwise the tab gets a Rex session of its own.
 fn open_in(
     rex: &Path,
     directory: &Path,
     command: &str,
     beside: Option<&TerminalTab>,
-) -> Result<()> {
+) -> Result<String> {
     let block = match beside.map(|tab| home_for(rex, tab)).transpose()?.flatten() {
         Some(session) => new_tab_block(&run_capture_timeout(
             &mut new_tab_command(rex, &session, directory),
@@ -164,7 +164,8 @@ fn open_in(
             COMMAND_TIMEOUT,
         )?)?,
     };
-    send(rex, &block, &format!("{command}\n"))
+    send(rex, &block, &format!("{command}\n"))?;
+    Ok(block)
 }
 
 /// A server that has just started answers only once it has brought back its
@@ -444,10 +445,10 @@ impl TerminalAdapter for Rex {
         command: &str,
         _selection: Selection,
         beside: Option<&TerminalTab>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let rex = executable()?;
         wait_for_server(&rex)?;
-        open_in(&rex, directory, command, beside)
+        open_in(&rex, directory, command, beside).map(Some)
     }
 
     fn is_running(&self) -> bool {
@@ -819,7 +820,12 @@ esac
                 "send -b block:4 resume",
             ]
         );
-        let calls = rex_calls(|rex| open_in(rex, Path::new("/me/app"), "resume", None).unwrap());
+        let calls = rex_calls(|rex| {
+            assert_eq!(
+                open_in(rex, Path::new("/me/app"), "resume", None).unwrap(),
+                "block:4"
+            );
+        });
         assert_eq!(
             calls,
             ["new app -c /me/app --json", "send -b block:4 resume"]

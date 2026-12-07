@@ -13,12 +13,12 @@ impl TerminalAdapter for Wezterm {
         command: &str,
         _selection: Selection,
         _beside: Option<&super::TerminalTab>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let mut process = Command::new("wezterm");
         process.args(["cli", "spawn", "--cwd"]);
         process.arg(directory);
         process.args(["--", "sh", "-lc", command]);
-        run_checked(process, "opening WezTerm tab")
+        run_checked(process, "opening WezTerm tab").map(|()| None)
     }
 
     fn is_running(&self) -> bool {

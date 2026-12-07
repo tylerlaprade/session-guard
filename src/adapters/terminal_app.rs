@@ -13,7 +13,7 @@ impl TerminalAdapter for TerminalApp {
         command: &str,
         _selection: Selection,
         _beside: Option<&super::TerminalTab>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let line = shell_line(directory, command);
         let mut command = Command::new("osascript");
         command.args([
@@ -21,7 +21,7 @@ impl TerminalAdapter for TerminalApp {
             include_str!("terminal_app_open_tab.applescript"),
             &line,
         ]);
-        run_checked(command, "opening Terminal.app tab")
+        run_checked(command, "opening Terminal.app tab").map(|()| None)
     }
 
     fn is_running(&self) -> bool {

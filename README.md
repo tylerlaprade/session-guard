@@ -252,8 +252,20 @@ session's folder, as someone resuming it by hand would: `claude --resume <id>`,
 and the tool, so the user's shell functions apply and a terminal that reruns
 programs after it restarts, as Rex does, trusts the restored one like any other.
 A restore is confirmed only once the tool is up: its hook registers it, or the
-daemon finds the tool's process, started for this restore and naming the
-session, and records it as the owner. An open tab alone is insufficient.
+daemon finds the tool's process naming the session and records it as the
+owner. Codex fires no hook before a resumed thread's first prompt, so an idle
+restored Codex is confirmed by its process alone. The daemon tells the process
+it started by the tab it typed the resume into, in a terminal that names its
+tabs (Rex, which gets every restore typed at once and each one awaited in
+turn), and in other terminals by the process starting no earlier than the
+daemon began waiting on that tab. An open tab alone is insufficient.
+
+A session whose tool is already running is never opened again, in any
+terminal. If a tool comes up only after its restore stopped waiting, the
+restore is reported as failed, and the next restore finds the tool's process
+naming the session and records it as the owner instead of opening another tab.
+An editor counts only in its own named tab, since its command line can name
+another editor's file.
 
 Registry updates replace complete, synced snapshots under a stable lock.
 Pending records remain on disk throughout a restore. A failed restore retains

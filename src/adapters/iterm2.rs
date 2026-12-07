@@ -15,7 +15,7 @@ impl TerminalAdapter for Iterm2 {
         command: &str,
         _selection: Selection,
         _beside: Option<&super::TerminalTab>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         if !self.is_running() {
             self.launch()?;
             thread::sleep(Duration::from_millis(700));
@@ -24,7 +24,7 @@ impl TerminalAdapter for Iterm2 {
         let line = shell_line(directory, command);
         let mut command = Command::new("osascript");
         command.args(["-e", include_str!("iterm2_open_tab.applescript"), &line]);
-        run_checked(command, "opening iTerm2 tab")
+        run_checked(command, "opening iTerm2 tab").map(|()| None)
     }
 
     fn is_running(&self) -> bool {

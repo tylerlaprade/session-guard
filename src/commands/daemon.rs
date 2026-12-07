@@ -6,7 +6,7 @@ use crate::harness::{Discovery, Integration};
 use crate::last_sessions::{self, LastSessionRecord};
 use crate::lockout::{self, Lockout};
 use crate::paths;
-use crate::process::{self, ProcessSnapshot};
+use crate::process::{self, ProcInfo, ProcessSnapshot};
 use crate::scan;
 use crate::sessions::{self, SessionRecord, SessionState};
 use crate::transcripts;
@@ -566,6 +566,7 @@ pub fn restore_once(mode: RestoreMode) -> Result<RestoreSummary> {
     // exclusive sessions lock stall hook-driven register/deregister (codex
     // kills its SessionEnd hook after one second).
     let processes = ProcessSnapshot::capture()?;
+    let listed = process::list_processes()?;
     let awaiting_workspace = match crate::workspaces::cw() {
         Some(cw) => rebuild_missing_workspaces(&cw, &sessions::read_sessions(&path)?, &processes)?,
         None => HashSet::new(),
@@ -603,6 +604,15 @@ pub fn restore_once(mode: RestoreMode) -> Result<RestoreSummary> {
 
             if session_is_alive(&session, &processes) {
                 session.mark_active();
+                alive_kept.push(session);
+                continue;
+            }
+
+            if owned_where_it_runs(&mut session, &listed) {
+                log_line(&format!(
+                    "already running, so owned rather than reopened: {} {}",
+                    session.tool, session.session_id
+                ))?;
                 alive_kept.push(session);
                 continue;
             }
@@ -820,7 +830,9 @@ fn open_restores_in(
         if reopened.is_ok() {
             in_view.opened(&session);
         }
-        let owned = reopened.and_then(|_| wait_for_restore_owner(path, &session.session_id));
+        let owned = reopened.and_then(|reopened| {
+            wait_for_restore_owner(path, &session.session_id, reopened.tab(&session))
+        });
         record_owner(summary, &session, owned)?;
     }
     if let Err(error) = in_view.give_back(adapter.as_ref(), path) {
@@ -913,14 +925,14 @@ fn reopen_together(
                     "{kind} resumes it in its tab itself: {} {}",
                     session.tool, session.session_id
                 ))?;
-                awaiting.push(session);
+                awaiting.push((session, Reopened::ByTerminal));
             }
-            Ok(Reopened::InATab) => awaiting.push(session),
+            Ok(reopened @ Reopened::InATab(_)) => awaiting.push((session, reopened)),
             Err(error) => record_owner(summary, &session, Err(error))?,
         }
     }
-    for session in awaiting {
-        let owned = wait_for_restore_owner(path, &session.session_id);
+    for (session, reopened) in awaiting {
+        let owned = wait_for_restore_owner(path, &session.session_id, reopened.tab(&session));
         record_owner(summary, &session, owned)?;
     }
     Ok(())
@@ -1131,10 +1143,23 @@ fn terminal_executable(
 // waiting, and a new tab would sit beside it.
 #[derive(Debug, PartialEq, Eq)]
 enum Reopened {
-    InATab,
+    /// Typed into a tab, named for a terminal that names its tabs.
+    InATab(Option<String>),
     /// The terminal starts it in its tab again on its own.
     ByTerminal,
     TabClosed,
+}
+
+impl Reopened {
+    /// The tab the session's tool starts in, for a terminal that names its
+    /// tabs.
+    fn tab<'a>(&'a self, session: &'a SessionRecord) -> Option<&'a str> {
+        match self {
+            Self::InATab(tab) => tab.as_deref(),
+            Self::ByTerminal => named_tab(session),
+            Self::TabClosed => None,
+        }
+    }
 }
 
 // A reboot takes every tab down, and a terminal that brings its sessions back
@@ -1146,7 +1171,7 @@ fn open_restored_tab(
     command: &str,
 ) -> Result<Reopened> {
     match run_in_session_tab(adapter, session, command)? {
-        NamedTab::Ran => Ok(Reopened::InATab),
+        NamedTab::Ran => Ok(Reopened::InATab(named_tab(session).map(str::to_string))),
         NamedTab::Closed if !session.tab_ended_by_reboot => Ok(Reopened::TabClosed),
         NamedTab::Closed | NamedTab::Unavailable => adapter
             .open_tab(
@@ -1155,7 +1180,7 @@ fn open_restored_tab(
                 Selection::Take,
                 session.terminal_tab.as_ref(),
             )
-            .map(|()| Reopened::InATab),
+            .map(Reopened::InATab),
     }
 }
 
@@ -1235,7 +1260,7 @@ fn start_in_background(
         "starting a background session",
         BACKGROUND_START_TIMEOUT,
     )
-    .and_then(|_| wait_for_restore_owner(path, &session.session_id));
+    .and_then(|_| wait_for_restore_owner(path, &session.session_id, None));
     sessions::with_sessions_mut(path, |sessions| {
         if let Some(record) = sessions
             .iter_mut()
@@ -1334,7 +1359,7 @@ fn attach_backgrounded(processes: &ProcessSnapshot) -> Result<()> {
             },
             None,
         ) {
-            Ok(()) => {
+            Ok(_) => {
                 log_line(&format!(
                     "opened a tab for a background session: {} {}",
                     session.tool, session.session_id
@@ -1430,12 +1455,18 @@ fn record_holds(
     })
 }
 
-// A tool's hook registers it, but a restore does not wait on a hook: the
-// tool's own process, started for this restore, proves it came back, and
-// becomes the session's owner. An editor has no hook at all.
-fn wait_for_restore_owner(path: &std::path::Path, session_id: &str) -> Result<()> {
+// A tool's hook registers it, but a restore does not wait on a hook: Codex
+// fires none until its first turn. The tool's own process, started for this
+// restore, proves it came back, and becomes the session's owner. An editor has
+// no hook at all.
+fn wait_for_restore_owner(
+    path: &std::path::Path,
+    session_id: &str,
+    tab: Option<&str>,
+) -> Result<()> {
     // Start times count whole seconds, and the tab was opened before this.
     let typed_at = chrono::Utc::now().naive_utc() - chrono::Duration::seconds(5);
+    let found = tab.map_or(Found::Since(typed_at), Found::InTab);
     let deadline = Instant::now() + RESTORE_RECEIPT_TIMEOUT;
     for attempt in 0_u32.. {
         let processes = ProcessSnapshot::capture()?;
@@ -1450,7 +1481,9 @@ fn wait_for_restore_owner(path: &std::path::Path, session_id: &str) -> Result<()
             return Ok(());
         }
         if attempt % 5 == 4
-            && let Some(tool) = restored_process(session, typed_at)
+            && let Some(tool) = process::list_processes()
+                .ok()
+                .and_then(|listed| running(session, found, &listed))
         {
             return adopt(path, session_id, tool);
         }
@@ -1462,50 +1495,79 @@ fn wait_for_restore_owner(path: &std::path::Path, session_id: &str) -> Result<()
     unreachable!("the attempts outlast the deadline")
 }
 
-/// The process a restore started for `session`: the tool's, named by the
-/// session's own resume command, or the editor's exact command, started no
-/// earlier than the restore.
-fn restored_process(session: &SessionRecord, typed_at: chrono::NaiveDateTime) -> Option<i32> {
-    let words: Vec<String> = match &session.command {
-        Some(command) => command.clone(),
-        None => vec![session.session_id.clone()],
-    };
-    process::list_processes()
-        .ok()?
-        .into_iter()
+/// Where a session's process is found. A restore knows the process it
+/// started by the tab it typed the resume into, for a terminal that names its
+/// tabs, or else by the process starting no earlier than its wait: Rex gets
+/// every restore typed at once and each one awaited in turn, so a tool there
+/// can start long before its wait does. A tool's process names its session
+/// wherever it runs.
+#[derive(Clone, Copy)]
+enum Found<'a> {
+    InTab(&'a str),
+    Since(chrono::NaiveDateTime),
+    Anywhere,
+}
+
+/// The process running `session`, as `found` places it: the tool's own,
+/// naming the session, or the editor's exact command.
+fn running(session: &SessionRecord, found: Found, listed: &[ProcInfo]) -> Option<i32> {
+    listed
+        .iter()
         .filter(|candidate| {
             let argv: Vec<&str> = candidate.command.split_whitespace().collect();
             match &session.command {
-                Some(_) => argv.iter().copied().eq(words.iter().map(String::as_str)),
+                Some(command) => argv.iter().copied().eq(command.iter().map(String::as_str)),
                 None => {
                     argv.contains(&session.session_id.as_str())
-                        && session
-                            .tool
-                            .spec()
-                            .identifies_process
-                            .is_none_or(|identifies| identifies(candidate))
+                        && session.tool.spec().owns_process(candidate)
                 }
             }
         })
-        .find(|candidate| {
-            process::process_start_identity(candidate.pid)
+        .find(|candidate| match found {
+            Found::InTab(tab) => crate::adapters::terminal_tab(candidate.pid)
+                .is_some_and(|runs_in| runs_in.id == tab),
+            Found::Since(typed_at) => process::process_start_identity(candidate.pid)
                 .ok()
                 .as_deref()
                 .and_then(process::parse_identity)
-                .is_some_and(|started| started >= typed_at)
+                .is_some_and(|started| started >= typed_at),
+            Found::Anywhere => true,
         })
         .map(|candidate| candidate.pid)
 }
 
+/// A session already running, started by an earlier restore that gave up
+/// waiting on it, by its terminal or by hand, is owned by that process rather
+/// than opened a second time. An editor's command, unlike a tool's, can name
+/// another editor's session, so an editor counts only in its own tab.
+fn owned_where_it_runs(session: &mut SessionRecord, listed: &[ProcInfo]) -> bool {
+    let found = match (&session.command, named_tab(session)) {
+        (None, _) => Found::Anywhere,
+        (Some(_), Some(tab)) => Found::InTab(tab),
+        (Some(_), None) => return false,
+    };
+    let Some(process) = running(session, found, listed) else {
+        return false;
+    };
+    own(session, process);
+    true
+}
+
+fn own(record: &mut SessionRecord, tool: i32) {
+    crate::commands::register::set_owner(record, tool, process::parent_pid(tool));
+    record.mark_active();
+    record.source = Some("restore".to_string());
+}
+
 fn adopt(path: &std::path::Path, session_id: &str, tool: i32) -> Result<()> {
     sessions::with_sessions_mut(path, |sessions| {
-        let record = sessions
-            .iter_mut()
-            .find(|record| record.session_id == session_id)
-            .context("restore record no longer exists")?;
-        crate::commands::register::set_owner(record, tool, process::parent_pid(tool));
-        record.mark_active();
-        record.source = Some("restore".to_string());
+        own(
+            sessions
+                .iter_mut()
+                .find(|record| record.session_id == session_id)
+                .context("restore record no longer exists")?,
+            tool,
+        );
         Ok(())
     })?;
     log_line(&format!(
@@ -1626,7 +1688,7 @@ fn reopen_killed_tool(pid: i32, status: i32) -> Result<()> {
     };
     let command = restore_line(&path, &session.session_id)?;
     let retyped = retype_in_tab(adapter_for(kind).as_ref(), &session, &tty, &command, || {
-        wait_for_restore_owner(&path, &session.session_id).is_ok()
+        wait_for_restore_owner(&path, &session.session_id, named_tab(&session)).is_ok()
     });
     log_line(&format!(
         "{} {} killed by signal {signal}: {}",
@@ -2046,7 +2108,7 @@ fn reopen_in_living_tabs(processes: &ProcessSnapshot) -> Result<Vec<SessionRecor
             }
         };
         match retype_in_tab(adapter.as_ref(), &session, tty, &command, || {
-            wait_for_restore_owner(&path, &session.session_id).is_ok()
+            wait_for_restore_owner(&path, &session.session_id, named_tab(&session)).is_ok()
         }) {
             Retype::Reopened => reopened.push(session),
             Retype::Released => released.push(session.session_id),
@@ -2643,14 +2705,69 @@ mod tests {
             .spawn()
             .unwrap();
         editor.command = Some(vec!["/bin/sleep".into(), "29.5".into()]);
+        let listed = process::list_processes().unwrap();
         assert_eq!(
-            restored_process(&editor, typed_at),
+            running(&editor, Found::Since(typed_at), &listed),
             Some(i32::try_from(started.id()).unwrap())
         );
         editor.command = Some(vec!["/bin/sleep".into(), "29".into()]);
-        assert_eq!(restored_process(&editor, typed_at), None);
+        assert_eq!(running(&editor, Found::Since(typed_at), &listed), None);
         started.kill().unwrap();
         started.wait().unwrap();
+    }
+
+    /// Codex resuming a session, as a process the kernel names `codex`:
+    /// `sleep`, so the session's id is how long it runs.
+    fn parked_codex(folder: &tempfile::TempDir, session: &str) -> std::process::Child {
+        let codex = folder.path().join("codex");
+        std::os::unix::fs::symlink("/bin/sleep", &codex).unwrap();
+        std::process::Command::new(codex)
+            .arg(session)
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_tool_already_running_is_owned_rather_than_reopened() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut session = sample(crate::tool("codex"), "29.75");
+        session.mark_recoverable();
+        let mut codex = parked_codex(&folder, &session.session_id);
+        assert!(owned_where_it_runs(
+            &mut session,
+            &process::list_processes().unwrap()
+        ));
+        assert_eq!(session.state, SessionState::Active);
+        assert!(!session.restore_pending);
+        assert_eq!(session.pid, Some(i32::try_from(codex.id()).unwrap()));
+        assert_eq!(
+            session.shell_pid,
+            Some(i32::try_from(std::process::id()).unwrap())
+        );
+        codex.kill().unwrap();
+        codex.wait().unwrap();
+    }
+
+    #[test]
+    fn a_process_that_only_names_the_session_leaves_it_to_its_restore() {
+        let mut session = sample(crate::tool("codex"), "29.625");
+        session.mark_recoverable();
+        let mut namesake = std::process::Command::new("/bin/sleep")
+            .arg(&session.session_id)
+            .spawn()
+            .unwrap();
+        let mut editor = sample(Tool::editor(), "sleep-2");
+        editor.command = Some(vec!["/bin/sleep".into(), "29.625".into()]);
+        editor.mark_recoverable();
+        let listed = process::list_processes().unwrap();
+        assert!(!owned_where_it_runs(&mut session, &listed));
+        assert!(!owned_where_it_runs(&mut editor, &listed));
+        for record in [&session, &editor] {
+            assert_eq!(record.state, SessionState::Recoverable);
+            assert!(record.restore_pending);
+        }
+        namesake.kill().unwrap();
+        namesake.wait().unwrap();
     }
 
     #[test]
@@ -2850,12 +2967,12 @@ mod tests {
             _: &str,
             _: Selection,
             beside: Option<&crate::adapters::TerminalTab>,
-        ) -> Result<()> {
+        ) -> Result<Option<String>> {
             self.asked.borrow_mut().push(beside.map_or_else(
                 || "new tab".to_string(),
                 |tab| format!("new tab beside {}", tab.id),
             ));
-            Ok(())
+            Ok(Some("block:opened".to_string()))
         }
         fn is_running(&self) -> bool {
             true
@@ -2891,7 +3008,7 @@ mod tests {
             _: &str,
             _: Selection,
             _: Option<&crate::adapters::TerminalTab>,
-        ) -> Result<()> {
+        ) -> Result<Option<String>> {
             anyhow::bail!("opening a tab timed out")
         }
         fn is_running(&self) -> bool {
@@ -3038,7 +3155,7 @@ mod tests {
         };
         assert_eq!(
             open_restored_tab(&terminal, &session, "resume").unwrap(),
-            Reopened::InATab
+            Reopened::InATab(Some("block:1".to_string()))
         );
         assert_eq!(*terminal.asked.borrow(), ["block:1"]);
     }
@@ -3109,7 +3226,7 @@ mod tests {
         };
         assert_eq!(
             open_restored_tab(&terminal, &session, "resume").unwrap(),
-            Reopened::InATab
+            Reopened::InATab(Some("block:opened".to_string()))
         );
         assert_eq!(
             *terminal.asked.borrow(),

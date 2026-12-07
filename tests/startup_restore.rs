@@ -14,27 +14,97 @@ static ONE_TERMINAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct Daemon {
     child: Child,
+    /// Each tab's process group, one to a line.
     launcher_pid: std::path::PathBuf,
-    // The daemon finds the terminal by its process name, and opens no tab for
-    // a terminal that is not running.
-    terminal: Child,
+    // The daemon finds a terminal it scripts by its process name, and opens no
+    // tab for a terminal that is not running. Rex's server answers for Rex.
+    terminal: Option<Child>,
 }
 
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = self.terminal.kill();
-        let _ = self.terminal.wait();
-        if let Ok(contents) = fs::read_to_string(&self.launcher_pid)
-            && let Ok(pid) = contents.trim().parse::<i32>()
-            && pid > 1
-        {
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
+        if let Some(terminal) = &mut self.terminal {
+            let _ = terminal.kill();
+            let _ = terminal.wait();
+        }
+        let launched = fs::read_to_string(&self.launcher_pid).unwrap_or_default();
+        for pid in launched.lines().filter_map(|line| line.parse::<i32>().ok()) {
+            if pid > 1 {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
             }
         }
     }
+}
+
+/// The macOS commands the daemon calls, answered as a Mac running only the
+/// stand-in terminal would. Each line a restore types into a tab is run and
+/// kept in `typed`.
+fn fake_mac_tools(bin: &std::path::Path) {
+    let script = bin.join("osascript");
+    fs::write(&script, r#"#!/usr/bin/env python3
+import os, pathlib, subprocess, sys
+script = sys.argv[sys.argv.index("-e") + 1]
+if "display notification" in " ".join(sys.argv):
+    pass
+elif "is running" in script:
+    print("true")
+elif "working directory of focused terminal" in script:
+    print("/tmp")
+elif "initialInput" in script:
+    directory, typed = sys.argv[sys.argv.index("-e") + 2:][:2]
+    with pathlib.Path(os.environ["HOME"], "typed").open("a") as kept:
+        kept.write(typed)
+    child = subprocess.Popen(["/bin/sh", "-c", typed], cwd=directory,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    pathlib.Path(os.environ["HOME"], "launcher.pid").write_text(str(child.pid))
+    print("test-window\ttest-tab")
+"#).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    // The real log would read this Mac's own terminal, and its stored log
+    // takes minutes to scan; no lockout is ever reported here.
+    let log = bin.join("log");
+    fs::write(
+        &log,
+        "#!/bin/sh\n[ \"$1\" = stream ] && exec sleep 60\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn spawn_daemon(home: &std::path::Path, bin: &std::path::Path, session: &str) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_session-guard"))
+        .arg("daemon")
+        .env("HOME", home)
+        .env("TMPDIR", home)
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+        .env("CODEX_HOME", home.join(".codex"))
+        .env("SHELL", "/bin/sh")
+        .env_remove("REX_SERVER")
+        .env_remove("REX_SESSION")
+        .env_remove("REX_BLOCK")
+        .env("TEST_BINARY", env!("CARGO_BIN_EXE_session-guard"))
+        .env("TEST_SESSION", session)
+        .env(
+            "SESSION_GUARD_SCREEN_NOTICES",
+            format!(
+                "test.session-guard.{}",
+                home.file_name().unwrap().to_string_lossy()
+            ),
+        )
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap()
 }
 
 #[derive(Clone, Copy)]
@@ -116,64 +186,8 @@ fn run_startup(
         )
         .unwrap();
     }
-    let script = bin.join("osascript");
-    fs::write(&script, r#"#!/usr/bin/env python3
-import os, pathlib, subprocess, sys
-script = sys.argv[sys.argv.index("-e") + 1]
-if "display notification" in " ".join(sys.argv):
-    pass
-elif "is running" in script:
-    print("true")
-elif "working directory of focused terminal" in script:
-    print("/tmp")
-elif "initialInput" in script:
-    directory, typed = sys.argv[sys.argv.index("-e") + 2:][:2]
-    child = subprocess.Popen(["/bin/sh", "-c", typed], cwd=directory,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True)
-    pathlib.Path(os.environ["HOME"], "launcher.pid").write_text(str(child.pid))
-    print("test-window\ttest-tab")
-"#).unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    // The real log would read this Mac's own terminal, and its stored log
-    // takes minutes to scan; no lockout is ever reported here.
-    let log = bin.join("log");
-    fs::write(
-        &log,
-        "#!/bin/sh\n[ \"$1\" = stream ] && exec sleep 60\nexit 0\n",
-    )
-    .unwrap();
-    fs::set_permissions(&log, fs::Permissions::from_mode(0o755)).unwrap();
-    let spawn_daemon = || {
-        Command::new(env!("CARGO_BIN_EXE_session-guard"))
-            .arg("daemon")
-            .env("HOME", home)
-            .env("TMPDIR", home)
-            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
-            .env("CODEX_HOME", home.join(".codex"))
-            .env("SHELL", "/bin/sh")
-            .env_remove("REX_SERVER")
-            .env_remove("REX_SESSION")
-            .env_remove("REX_BLOCK")
-            .env("TEST_BINARY", env!("CARGO_BIN_EXE_session-guard"))
-            .env("TEST_SESSION", session)
-            .env(
-                "SESSION_GUARD_SCREEN_NOTICES",
-                format!(
-                    "test.session-guard.{}",
-                    home.file_name().unwrap().to_string_lossy()
-                ),
-            )
-            .env(
-                "PATH",
-                format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()),
-            )
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap()
-    };
+    fake_mac_tools(&bin);
+    let spawn = || spawn_daemon(home, &bin, session);
     let stand_in = common::example("alacritty");
     let _one_terminal = ONE_TERMINAL
         .lock()
@@ -181,9 +195,9 @@ elif "initialInput" in script:
     fs::copy(stand_in, home.join("ghostty")).unwrap();
     let terminal = Command::new(home.join("ghostty")).spawn().unwrap();
     let mut daemon = Daemon {
-        child: spawn_daemon(),
+        child: spawn(),
         launcher_pid: home.join("launcher.pid"),
-        terminal,
+        terminal: Some(terminal),
     };
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut first_owner = None;
@@ -218,7 +232,7 @@ elif "initialInput" in script:
                     )
                     .unwrap();
                     first_owner = Some(owner);
-                    daemon.child = spawn_daemon();
+                    daemon.child = spawn();
                     continue;
                 }
                 assert_ne!(Some(owner), first_owner);
@@ -310,4 +324,244 @@ fn restarting_only_the_daemon_does_not_reopen_observed_deaths() {
         .0
         .contains("Restored 0 sessions")
     );
+}
+
+/// A tool parked in a tab until the test ends.
+struct Parked(Child);
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn a_session_already_running_is_owned_and_a_restore_that_never_came_up_is_reported() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path();
+    let config = home.join(".config/session-guard");
+    let bin = home.join("bin");
+    let parked = home.join("parked");
+    for folder in [&config, &bin, &parked] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fake_mac_tools(&bin);
+    // Off the daemon's PATH, so a resume the daemon types starts no tool.
+    fs::copy(common::example("alacritty"), parked.join("codex")).unwrap();
+    let running = "4f0c9a5e-1d2b-4c3a-9e8f-7a6b5c4d3e21";
+    let never_came_up = "9b1e7d3c-5a4f-4e2d-8c1b-0f9e8d7c6b54";
+    let codex = Parked(
+        Command::new(parked.join("codex"))
+            .args(["resume", running])
+            .spawn()
+            .unwrap(),
+    );
+    let idle_since = Utc::now() - Age::days(3);
+    let record = |session: &str| {
+        json!({
+            "session_id": session, "tool": "codex", "pid": 2_147_483_647,
+            "shell_pid": 2_147_483_646, "directory": home, "session_name": null,
+            "registered_at": idle_since, "last_seen_at": idle_since, "state": "recoverable",
+            "dead_at": idle_since, "restore_pending": true
+        })
+    };
+    fs::write(config.join("terminal"), "ghostty\n").unwrap();
+    fs::write(
+        config.join("active-sessions.json"),
+        json!([record(running), record(never_came_up)]).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        config.join("daemon-heartbeat"),
+        json!({"timestamp": Utc::now(), "boot_id": "previous-boot"}).to_string(),
+    )
+    .unwrap();
+    let _one_terminal = ONE_TERMINAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fs::copy(common::example("alacritty"), home.join("ghostty")).unwrap();
+    let _daemon = Daemon {
+        child: spawn_daemon(home, &bin, never_came_up),
+        launcher_pid: home.join("launcher.pid"),
+        terminal: Some(Command::new(home.join("ghostty")).spawn().unwrap()),
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let log = loop {
+        let log = fs::read_to_string(config.join("daemon.log")).unwrap_or_default();
+        if log.contains("Restored ") {
+            break log;
+        }
+        assert!(Instant::now() < deadline, "startup did not finish: {log}");
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        log.contains(&format!(
+            "already running, so owned rather than reopened: codex {running}"
+        )),
+        "{log}"
+    );
+    assert!(
+        log.contains("Restored 0 sessions") && log.contains("Failed to restore 1 sessions."),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "failed to restore {never_came_up} in {}: restored tab did not register a live owner",
+            home.display()
+        )),
+        "{log}"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join("typed")).unwrap(),
+        format!(
+            "cd '{}' && codex resume '{never_came_up}'\n",
+            home.display()
+        )
+    );
+    let records: Value =
+        serde_json::from_slice(&fs::read(config.join("active-sessions.json")).unwrap()).unwrap();
+    let owned = records
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["session_id"] == running)
+        .unwrap();
+    assert_eq!(owned["state"], "active");
+    assert_eq!(owned["restore_pending"], false);
+    assert_eq!(owned["pid"], codex.0.id());
+}
+
+/// Rex's command, answering for one Rex session whose tabs are `blocks`, top
+/// to bottom, each at its prompt. Each line typed into a tab is run there,
+/// where `parked` holds the only tools.
+fn fake_rex(bin: &std::path::Path, parked: &std::path::Path, blocks: &[&str]) {
+    let rex = bin.join("rex");
+    fs::write(
+        &rex,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+args = [arg for arg in sys.argv[1:] if arg != "--autostart=false"]
+fake = json.loads(pathlib.Path(__file__).with_name("fake-rex.json").read_text())
+blocks = fake["blocks"]
+home = pathlib.Path(os.environ["HOME"])
+if args[:2] == ["server", "status"]:
+    pass
+elif args == ["ls", "--json"]:
+    print(json.dumps({"sessions": [{"session_id": "session:1"}]}))
+elif args[:3] == ["window", "ls", "-s"]:
+    print(json.dumps({"active_window_id": None, "windows": [
+        {"window_id": f"window:{block}", "focused_block_id": block, "layers": [{"blocks": [{"block_id": block}]}]}
+        for block in blocks]}))
+elif args[:3] == ["block", "ls", "-s"]:
+    print(json.dumps({"blocks": [{"block_id": block} for block in blocks]}))
+elif args[:2] == ["block", "call"] and args[-1] == "program_resume_records":
+    print(json.dumps({"records": []}))
+elif args[:2] == ["block", "call"] and args[-1] == "process":
+    print(json.dumps({"foreground": {"argv0": "-zsh"}}))
+elif args[:2] == ["send", "-b"]:
+    block, typed = args[2], args[3].lstrip("\x15")
+    child = subprocess.Popen(["/bin/sh", "-c", typed], cwd=home,
+                             env={**os.environ, "REX_BLOCK": block, "PATH": fake["parked"] + ":/usr/bin:/bin"},
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    with (home / "launcher.pid").open("a") as launched:
+        launched.write(f"{child.pid}\n")
+else:
+    sys.exit(1)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&rex, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        bin.join("fake-rex.json"),
+        json!({"blocks": blocks, "parked": parked}).to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn rex_confirms_each_tool_in_the_tab_it_was_typed_into_however_long_its_wait_came_after() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path();
+    let config = home.join(".config/session-guard");
+    let bin = home.join("bin");
+    let parked = home.join("parked");
+    for folder in [&config, &bin, &parked] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fake_mac_tools(&bin);
+    let blocks = ["block:awaited-first", "block:awaited-second"];
+    fake_rex(&bin, &parked, &blocks);
+    fs::copy(common::example("alacritty"), parked.join("codex")).unwrap();
+    let never_came_up = "2c6d8e1f-3b4a-4f5e-9d0c-1a2b3c4d5e6f";
+    let came_up_at_once = "8e7d6c5b-4a39-4281-b7c6-d5e4f3a2b1c0";
+    let idle_since = Utc::now() - Age::days(3);
+    let record = |session: &str, tool: &str, block: &str| {
+        json!({
+            "session_id": session, "tool": tool, "pid": 2_147_483_647,
+            "shell_pid": 2_147_483_646, "directory": home, "session_name": null,
+            "registered_at": idle_since, "last_seen_at": idle_since, "state": "recoverable",
+            "dead_at": idle_since, "restore_pending": true,
+            "terminal_tab": {"terminal": "rex", "id": block}
+        })
+    };
+    fs::write(config.join("terminal"), "rex\n").unwrap();
+    fs::write(
+        config.join("active-sessions.json"),
+        json!([
+            record(never_came_up, "claude", blocks[0]),
+            record(came_up_at_once, "codex", blocks[1]),
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        config.join("daemon-heartbeat"),
+        json!({"timestamp": Utc::now(), "boot_id": "previous-boot"}).to_string(),
+    )
+    .unwrap();
+    let _daemon = Daemon {
+        child: spawn_daemon(home, &bin, came_up_at_once),
+        launcher_pid: home.join("launcher.pid"),
+        terminal: None,
+    };
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let log = loop {
+        let log = fs::read_to_string(config.join("daemon.log")).unwrap_or_default();
+        if log.contains("Restored ") {
+            break log;
+        }
+        assert!(Instant::now() < deadline, "startup did not finish: {log}");
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        log.contains(&format!(
+            "confirmed restored owner: codex {came_up_at_once}"
+        )),
+        "{log}"
+    );
+    assert!(
+        log.contains("Restored 1 sessions (0 Claude Code, 1 Codex")
+            && log.contains("Failed to restore 1 sessions."),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "failed to restore {never_came_up} in {}: restored tab did not register a live owner",
+            home.display()
+        )),
+        "{log}"
+    );
+    let records: Value =
+        serde_json::from_slice(&fs::read(config.join("active-sessions.json")).unwrap()).unwrap();
+    let restored = records
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["session_id"] == came_up_at_once)
+        .unwrap();
+    assert_eq!(restored["state"], "active");
+    assert_eq!(restored["restore_pending"], false);
+    assert_eq!(restored["terminal_tab"]["id"], blocks[1]);
 }

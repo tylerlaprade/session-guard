@@ -27,13 +27,14 @@ pub enum Selection {
 pub trait TerminalAdapter {
     /// `beside` is the tab the session last ran in, as a terminal that names
     /// its tabs names it, so the new tab can open among that tab's neighbors.
+    /// Returns the new tab's name, for a terminal that names its tabs.
     fn open_tab(
         &self,
         directory: &Path,
         command: &str,
         selection: Selection,
         beside: Option<&TerminalTab>,
-    ) -> Result<()>;
+    ) -> Result<Option<String>>;
     fn is_running(&self) -> bool;
     fn launch(&self) -> Result<()>;
     /// Whether every tab asked for so far has been added or never will be:

@@ -13,12 +13,12 @@ impl TerminalAdapter for Kitty {
         command: &str,
         _selection: Selection,
         _beside: Option<&super::TerminalTab>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let mut process = Command::new("kitty");
         process.args(["@", "launch", "--type=tab", "--cwd"]);
         process.arg(directory);
         process.args(["sh", "-lc", command]);
-        run_checked(process, "opening kitty tab")
+        run_checked(process, "opening kitty tab").map(|()| None)
     }
 
     fn is_running(&self) -> bool {
