@@ -67,8 +67,18 @@ fn a_kill_9_reads_as_a_crash_unless_the_session_was_forgotten_first() {
     )
     .unwrap();
     fs::set_permissions(bin.join("log"), fs::Permissions::from_mode(0o755)).unwrap();
-    let mut forgotten = Command::new(common::example("alacritty")).spawn().unwrap();
-    let mut crashed = Command::new(common::example("alacritty")).spawn().unwrap();
+    fs::write(bin.join("osascript"), "#!/bin/sh\necho false\n").unwrap();
+    fs::set_permissions(bin.join("osascript"), fs::Permissions::from_mode(0o755)).unwrap();
+    let tool = || {
+        Command::new(common::example("alacritty"))
+            .env_remove("REX_BLOCK")
+            .env_remove("REX_SESSION")
+            .env_remove("REX_SERVER")
+            .spawn()
+            .unwrap()
+    };
+    let mut forgotten = tool();
+    let mut crashed = tool();
     register(root, FORGOTTEN, forgotten.id());
     register(root, CRASHED, crashed.id());
     let _daemon = Stopped(
@@ -124,6 +134,14 @@ fn a_kill_9_reads_as_a_crash_unless_the_session_was_forgotten_first() {
         daemon_log().contains(&format!("claude {CRASHED} killed by signal 9"))
     });
 
+    assert!(
+        daemon_log().contains(&format!(
+            "pid={} signal=9 kernel reason=unclassified (exit detail 0x00000000)",
+            crashed.id()
+        )),
+        "{}",
+        daemon_log()
+    );
     assert!(!daemon_log().contains(FORGOTTEN), "{}", daemon_log());
     let records: Value =
         serde_json::from_slice(&fs::read(config.join("active-sessions.json")).unwrap()).unwrap();

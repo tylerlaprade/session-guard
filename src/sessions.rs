@@ -129,6 +129,8 @@ pub struct SessionRecord {
     // back was not closed by anyone.
     #[serde(default)]
     pub tab_ended_by_reboot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crashed_by: Option<i32>,
     #[serde(flatten)]
     pub unknown_fields: UnknownFields,
 }
@@ -184,6 +186,7 @@ impl SessionRecord {
             terminal_tab: pid.and_then(crate::adapters::terminal_tab),
             launched_in: None,
             tab_ended_by_reboot: false,
+            crashed_by: None,
             unknown_fields: UnknownFields::new(),
         }
     }
@@ -229,6 +232,7 @@ impl SessionRecord {
             terminal_tab: None,
             launched_in: None,
             tab_ended_by_reboot: false,
+            crashed_by: None,
             unknown_fields: UnknownFields::new(),
         }
     }
@@ -271,6 +275,7 @@ impl SessionRecord {
         self.dead_at = None;
         self.recoverable_until = None;
         self.ending_at = None;
+        self.crashed_by = None;
         self.last_seen_at = Utc::now();
         if self.source.as_deref() == Some("restored") {
             self.source = None;

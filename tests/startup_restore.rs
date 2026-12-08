@@ -61,7 +61,8 @@ elif "initialInput" in script:
     child = subprocess.Popen(["/bin/sh", "-c", typed], cwd=directory,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
-    pathlib.Path(os.environ["HOME"], "launcher.pid").write_text(str(child.pid))
+    with pathlib.Path(os.environ["HOME"], "launcher.pid").open("a") as launched:
+        launched.write(f"{child.pid}\n")
     print("test-window\ttest-tab")
 "#).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -199,7 +200,7 @@ fn run_startup(
         launcher_pid: home.join("launcher.pid"),
         terminal: Some(terminal),
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut deadline = Instant::now() + Duration::from_secs(30);
     let mut first_owner = None;
     loop {
         let log = fs::read_to_string(config.join("daemon.log")).unwrap_or_default();
@@ -233,6 +234,7 @@ fn run_startup(
                     .unwrap();
                     first_owner = Some(owner);
                     daemon.child = spawn();
+                    deadline = Instant::now() + Duration::from_secs(30);
                     continue;
                 }
                 assert_ne!(Some(owner), first_owner);
@@ -443,7 +445,7 @@ fn fake_rex(bin: &std::path::Path, parked: &std::path::Path, blocks: &[&str]) {
 import json, os, pathlib, subprocess, sys
 args = [arg for arg in sys.argv[1:] if arg != "--autostart=false"]
 fake = json.loads(pathlib.Path(__file__).with_name("fake-rex.json").read_text())
-blocks = fake["blocks"]
+blocks = [block for block in fake["blocks"] if not pathlib.Path(os.environ["HOME"], block).exists()]
 home = pathlib.Path(os.environ["HOME"])
 if args[:2] == ["server", "status"]:
     pass
@@ -453,6 +455,9 @@ elif args[:3] == ["window", "ls", "-s"]:
     print(json.dumps({"active_window_id": None, "windows": [
         {"window_id": f"window:{block}", "focused_block_id": block, "layers": [{"blocks": [{"block_id": block}]}]}
         for block in blocks]}))
+elif args[:4] == ["window", "new", "-s", "session:1"]:
+    import uuid
+    print(json.dumps({"block_ids": [f"block:{uuid.uuid4()}"]}))
 elif args[:3] == ["block", "ls", "-s"]:
     print(json.dumps({"blocks": [{"block_id": block} for block in blocks]}))
 elif args[:2] == ["block", "call"] and args[-1] == "program_resume_records":
@@ -461,6 +466,8 @@ elif args[:2] == ["block", "call"] and args[-1] == "process":
     print(json.dumps({"foreground": {"argv0": "-zsh"}}))
 elif args[:2] == ["send", "-b"]:
     block, typed = args[2], args[3].lstrip("\x15")
+    with (home / "typed").open("a") as output:
+        output.write(typed)
     child = subprocess.Popen(["/bin/sh", "-c", typed], cwd=home,
                              env={**os.environ, "REX_BLOCK": block, "PATH": fake["parked"] + ":/usr/bin:/bin"},
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -564,4 +571,166 @@ fn rex_confirms_each_tool_in_the_tab_it_was_typed_into_however_long_its_wait_cam
     assert_eq!(restored["state"], "active");
     assert_eq!(restored["restore_pending"], false);
     assert_eq!(restored["terminal_tab"]["id"], blocks[1]);
+}
+
+struct Tab {
+    shell: Child,
+    tool: i32,
+}
+
+impl Tab {
+    fn open(tool: &std::path::Path, block: &str) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+
+        let mut shell = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#""$1" & tool=$!; echo "$tool"; wait "$tool"; read -r line"#,
+                "tab",
+            ])
+            .arg(tool)
+            .env_remove("REX_SERVER")
+            .env("REX_BLOCK", block)
+            .env("REX_SESSION", "session:1")
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut child_pid = String::new();
+        BufReader::new(shell.stdout.take().unwrap())
+            .read_line(&mut child_pid)
+            .unwrap();
+        Self {
+            shell,
+            tool: child_pid.trim().parse().unwrap(),
+        }
+    }
+
+    fn close(&mut self) {
+        drop(self.shell.stdin.take());
+    }
+
+    fn signal_tool(&self, signal: i32) {
+        assert_eq!(unsafe { libc::kill(self.tool, signal) }, 0);
+    }
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(-i32::try_from(self.shell.id()).unwrap(), libc::SIGKILL);
+        }
+        let _ = self.shell.wait();
+    }
+}
+
+fn register_in_tab(root: &std::path::Path, session: &str, tab: &Tab) {
+    let registered = Command::new(env!("CARGO_BIN_EXE_session-guard"))
+        .args(["register", "--tool", "claude", "--session-id", session])
+        .arg("--pid")
+        .arg(tab.tool.to_string())
+        .arg("--shell-pid")
+        .arg(tab.shell.id().to_string())
+        .arg("--directory")
+        .arg(root)
+        .env("HOME", root)
+        .status()
+        .unwrap();
+    assert!(registered.success());
+}
+
+#[test]
+fn a_crash_whose_tab_then_closes_reopens_in_a_new_tab_while_a_closed_tab_stays_closed() {
+    const CRASHED: &str = "8e2f4a10-3c6d-4b7e-a1f2-0d9c8b7a6e5f";
+    const CLOSED: &str = "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f";
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let config = root.join(".config/session-guard");
+    let bin = root.join("bin");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir(&bin).unwrap();
+    fs::write(config.join("terminal"), "rex\n").unwrap();
+    fake_mac_tools(&bin);
+    fake_rex(&bin, &bin, &["block:closed", "block:crashed"]);
+    let _one_terminal = ONE_TERMINAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fs::copy(common::example("alacritty"), bin.join("claude")).unwrap();
+    fs::copy(common::example("alacritty"), root.join("Rex Server.test")).unwrap();
+    let _terminal = Parked(Command::new(root.join("Rex Server.test")).spawn().unwrap());
+    let mut closed = Tab::open(&common::example("alacritty"), "block:closed");
+    let mut crashed = Tab::open(&common::example("alacritty"), "block:crashed");
+    register_in_tab(root, CLOSED, &closed);
+    register_in_tab(root, CRASHED, &crashed);
+    let _daemon = Daemon {
+        child: spawn_daemon(root, &bin, CRASHED),
+        launcher_pid: root.join("launcher.pid"),
+        terminal: None,
+    };
+    let wait_for = |what: &str, diagnostic: &dyn Fn() -> String, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(35);
+        while !done() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {}",
+                diagnostic()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let daemon_log = || fs::read_to_string(config.join("daemon.log")).unwrap_or_default();
+    wait_for("the daemon to watch both tools", &daemon_log, &|| {
+        daemon_log().contains("watching 2 live tools for a kill")
+    });
+
+    fs::write(root.join("block:closed"), "").unwrap();
+    closed.signal_tool(libc::SIGKILL);
+    closed.close();
+    crashed.signal_tool(libc::SIGKILL);
+    wait_for(
+        "the crash to be left for a later pass",
+        &daemon_log,
+        &|| {
+            daemon_log().contains(&format!(
+                "claude {CRASHED} killed by signal 9: its shell is not back at its prompt"
+            ))
+        },
+    );
+    fs::write(root.join("block:crashed"), "").unwrap();
+    crashed.close();
+    let log_and_records = || {
+        format!(
+            "{}\n{}",
+            daemon_log(),
+            fs::read_to_string(config.join("active-sessions.json")).unwrap_or_default()
+        )
+    };
+    wait_for("the crash to be reopened", &log_and_records, &|| {
+        daemon_log().contains("crashed out of its tab: Restored 1 sessions")
+    });
+
+    let typed = fs::read_to_string(root.join("typed")).unwrap();
+    assert!(typed.contains(CRASHED), "{typed}");
+    assert!(!typed.contains(CLOSED), "{typed}");
+    assert!(daemon_log().contains(&format!(
+        "claude {CLOSED} killed by signal 9: its tab was already gone"
+    )));
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_session-guard"))
+            .args(["restore", "--all"])
+            .env("HOME", root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    wait_for(
+        "explicit recovery of the closed tab",
+        &log_and_records,
+        &|| daemon_log().contains("manual restore --all: Restored 1 sessions"),
+    );
+    let typed = fs::read_to_string(root.join("typed")).unwrap();
+    assert_eq!(typed.matches(CLOSED).count(), 1, "{typed}");
+    assert_eq!(typed.matches(CRASHED).count(), 1, "{typed}");
 }

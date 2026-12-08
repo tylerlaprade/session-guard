@@ -51,6 +51,52 @@ pub fn boot_identifier() -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessExit {
+    pub status: std::process::ExitStatus,
+    pub detail: u32,
+}
+
+impl ProcessExit {
+    #[cfg(target_os = "macos")]
+    fn from_event(data: isize) -> Self {
+        use std::os::unix::process::ExitStatusExt;
+        // XNU packs the wait status in the low 16 bits and the exit reasons above it.
+        let bits = data as u32;
+        Self {
+            status: std::process::ExitStatus::from_raw((bits & 0xffff) as i32),
+            detail: bits & !0xffff,
+        }
+    }
+
+    pub fn kernel_caused(self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.detail & libc::NOTE_EXIT_DETAIL_MASK != 0
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    pub fn kernel_reason(self) -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            if self.detail & libc::NOTE_EXIT_MEMORY != 0 {
+                return "memory kill";
+            }
+            if self.detail & libc::NOTE_EXIT_CSERROR != 0 {
+                return "code signing";
+            }
+            if self.detail & libc::NOTE_EXIT_DECRYPTFAIL != 0 {
+                return "executable decryption";
+            }
+        }
+        "unclassified"
+    }
+}
+
 /// Kernel notice of watched processes' exits, each with its wait status.
 // Apple's kqueue(2) calls NOTE_EXITSTATUS valid only for children, but the
 // kernel reports it for any process the user may signal; a test pins that.
@@ -80,7 +126,7 @@ impl ExitWatch {
             ident,
             filter: libc::EVFILT_PROC,
             flags: libc::EV_ADD | libc::EV_ONESHOT,
-            fflags: libc::NOTE_EXIT | libc::NOTE_EXITSTATUS,
+            fflags: libc::NOTE_EXIT | libc::NOTE_EXITSTATUS | libc::NOTE_EXIT_DETAIL,
             data: 0,
             udata: std::ptr::null_mut(),
         };
@@ -98,7 +144,7 @@ impl ExitWatch {
 
     /// Watched processes that exited, as (pid, wait status), waiting up to
     /// `timeout` for the first.
-    pub fn exits(&self, timeout: std::time::Duration) -> Vec<(i32, i32)> {
+    pub fn exits(&self, timeout: std::time::Duration) -> Vec<(i32, ProcessExit)> {
         let mut events: [libc::kevent; 16] = unsafe { std::mem::zeroed() };
         let wait = libc::timespec {
             tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
@@ -121,7 +167,7 @@ impl ExitWatch {
             .filter_map(|event| {
                 Some((
                     i32::try_from(event.ident).ok()?,
-                    i32::try_from(event.data).ok()?,
+                    ProcessExit::from_event(event.data),
                 ))
             })
             .collect()
@@ -141,7 +187,7 @@ impl ExitWatch {
         false
     }
 
-    pub fn exits(&self, timeout: std::time::Duration) -> Vec<(i32, i32)> {
+    pub fn exits(&self, timeout: std::time::Duration) -> Vec<(i32, ProcessExit)> {
         std::thread::sleep(timeout);
         Vec::new()
     }
@@ -457,6 +503,14 @@ impl ProcessSnapshot {
     /// it sits at its prompt rather than running a command.
     pub fn in_foreground(&self, pid: i32) -> bool {
         self.foreground.contains(&pid)
+    }
+
+    pub fn tty_has_foreground_job(&self, shell: i32) -> bool {
+        self.tty(shell).is_some_and(|tty| {
+            self.foreground
+                .iter()
+                .any(|pid| *pid != shell && self.tty(*pid) == Some(tty))
+        })
     }
 
     pub fn tty(&self, pid: i32) -> Option<&str> {
@@ -1028,7 +1082,25 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn a_kernel_exit_reason_preserves_the_wait_status() {
+        use std::os::unix::process::ExitStatusExt;
+        for (detail, reason) in [
+            (libc::NOTE_EXIT_MEMORY | 0x8000_0000, "memory kill"),
+            (libc::NOTE_EXIT_CSERROR, "code signing"),
+            (libc::NOTE_EXIT_DECRYPTFAIL, "executable decryption"),
+            (0, "unclassified"),
+        ] {
+            let exit = ProcessExit::from_event((detail | libc::SIGKILL as u32) as isize);
+            assert_eq!(exit.status.signal(), Some(libc::SIGKILL));
+            assert_eq!(exit.detail, detail);
+            assert_eq!(exit.kernel_reason(), reason);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn an_exit_watch_reads_the_status_of_a_process_it_did_not_start() {
+        use std::os::unix::process::ExitStatusExt;
         // The subshell exits at once, so launchd adopts the sleeper: the
         // process this test watches is not its child.
         let orphan = |script: &str| {
@@ -1054,8 +1126,9 @@ mod tests {
         while statuses.len() < 2 && std::time::Instant::now() < deadline {
             statuses.extend(watch.exits(std::time::Duration::from_secs(1)));
         }
-        assert_eq!(statuses.get(&exits), Some(&(3 << 8)));
-        assert_eq!(statuses.get(&killed), Some(&libc::SIGKILL));
+        assert_eq!(statuses[&exits].status.code(), Some(3));
+        assert_eq!(statuses[&killed].status.signal(), Some(libc::SIGKILL));
+        assert_eq!(statuses[&killed].kernel_reason(), "unclassified");
         assert!(!watch.watch(exits));
     }
 }

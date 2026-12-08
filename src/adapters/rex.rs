@@ -387,6 +387,19 @@ fn session_windows(rex: &Path, session: &str) -> Result<SessionWindows> {
     .context("Rex's tab list is not readable")
 }
 
+pub fn tab_is_placed(tab: &TerminalTab) -> Result<bool> {
+    let rex = executable()?;
+    let holder = match &tab.holder {
+        Some(holder) => holder.clone(),
+        None => match session_holding(&rex, &tab.id)? {
+            Some(holder) => holder,
+            None => return Ok(false),
+        },
+    };
+    let windows = session_windows(&rex, &holder)?;
+    Ok(on_screen(&[(holder, windows)], None).shows(&tab.id))
+}
+
 /// Every block from the top of the sidebar down: the Rex sessions in their
 /// order, each one's tabs in theirs. The tab in view is the selected one in
 /// the session the app shows, and its focused block leads.

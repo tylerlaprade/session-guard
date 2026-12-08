@@ -149,12 +149,14 @@ pub struct SettleSummary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RestoreMode {
+pub enum RestoreMode<'a> {
     Startup,
     Manual,
     All,
     /// Only the sessions an earlier pass held for a lockout.
     Held,
+    /// Only the sessions whose tool the crash watch saw crash.
+    Crashed(&'a HashMap<String, i32>),
 }
 
 pub fn run() -> Result<()> {
@@ -208,6 +210,7 @@ pub fn run() -> Result<()> {
         })
         .ok();
     let mut crash_restarts = crate::crash_restart::CrashRestarts::default();
+    let mut attempted_crashes = HashMap::new();
     let mut monitor_cycles_until_cleanup = CARGO_TARGET_CLEANUP_MONITOR_CYCLES;
     let mut tool_watch = ToolWatch::new();
     if let (Some(watch), Ok(processes)) = (tool_watch.as_mut(), ProcessSnapshot::capture()) {
@@ -222,8 +225,8 @@ pub fn run() -> Result<()> {
         match tool_watch.as_mut() {
             Some(watch) => {
                 while Instant::now() < second {
-                    for (pid, status) in watch.exits_before(second) {
-                        reopen_killed_tool(pid, status)?;
+                    for (pid, started, exit) in watch.exits_before(second) {
+                        reopen_killed_tool(pid, started.as_deref(), exit)?;
                     }
                 }
             }
@@ -302,6 +305,16 @@ pub fn run() -> Result<()> {
                         "restored in the tab it crashed in: {} {}",
                         session.tool, session.session_id
                     ))?;
+                }
+                let crashes = unattempted_crashes(&mut attempted_crashes, &processes)?;
+                if !crashes.is_empty() {
+                    let summary = restore_once(RestoreMode::Crashed(&crashes))?;
+                    announce_failures(&summary);
+                    log_line(&format!("crashed out of its tab: {}", summary.message()))?;
+                    for error in &summary.errors {
+                        log_line(error)?;
+                    }
+                    held_under = held_lockout(&summary).or(held_under);
                 }
                 let released = release_closed_tabs(&processes)?;
                 if released > 0 {
@@ -543,21 +556,24 @@ const TERMINAL_RELAUNCH_SETTLE_SECS: i64 = 5;
 // come back the moment it answers rather than at the next settle pass.
 const TERMINAL_RETURN_WATCH: Duration = Duration::from_secs(120);
 
-pub fn restore_once(mode: RestoreMode) -> Result<RestoreSummary> {
+pub fn restore_once(mode: RestoreMode<'_>) -> Result<RestoreSummary> {
     let restore_lock = crate::commands::restore::lock()?;
     restore_lock.lock_exclusive()?;
     let path = paths::sessions_file()?;
     let _ = sessions::repair_if_corrupt(&path)?;
-    let fallback_sessions = if sessions::read_sessions(&path)?.is_empty() {
-        transcripts::discover_recent_sessions().unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let fallback_sessions =
+        if !matches!(mode, RestoreMode::Crashed(_)) && sessions::read_sessions(&path)?.is_empty() {
+            transcripts::discover_recent_sessions().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
     // The previous epoch's final observation, read before this epoch starts
     // writing its own heartbeats.
     let heartbeat = match mode {
         RestoreMode::Startup => read_daemon_heartbeat(),
-        RestoreMode::Manual | RestoreMode::All | RestoreMode::Held => None,
+        RestoreMode::Manual | RestoreMode::All | RestoreMode::Held | RestoreMode::Crashed(_) => {
+            None
+        }
     };
     let rebooted = heartbeat
         .as_ref()
@@ -567,13 +583,26 @@ pub fn restore_once(mode: RestoreMode) -> Result<RestoreSummary> {
     // kills its SessionEnd hook after one second).
     let processes = ProcessSnapshot::capture()?;
     let listed = process::list_processes()?;
+    let terminal = configured_terminal().ok();
+    let selected = |session: &SessionRecord| match mode {
+        RestoreMode::Crashed(crashes) => session.pid.is_some_and(|pid| {
+            crashes.get(&session.session_id) == Some(&pid)
+                && crashed_out_of_its_tab(
+                    session,
+                    &processes,
+                    terminal_executable(session, terminal),
+                )
+        }),
+        RestoreMode::Startup | RestoreMode::All | RestoreMode::Manual | RestoreMode::Held => true,
+    };
     let awaiting_workspace = match crate::workspaces::cw() {
         Some(cw) => {
-            rebuild_missing_workspaces(&cw, &sessions::read_sessions(&path)?, &processes, log_line)?
+            let mut records = sessions::read_sessions(&path)?;
+            records.retain(&selected);
+            rebuild_missing_workspaces(&cw, &records, &processes, log_line)?
         }
         None => HashSet::new(),
     };
-    let terminal = configured_terminal().ok();
     let last_sessions_path = paths::last_sessions_file()?;
 
     // Phase 1: decide who to restore under the sessions lock (no AppleScript).
@@ -584,9 +613,9 @@ pub fn restore_once(mode: RestoreMode) -> Result<RestoreSummary> {
             sessions.extend(fallback_sessions.clone());
         }
 
-        let unique = deduplicate_sessions(std::mem::take(sessions), &mut summary, &processes);
-
-        let mut alive_kept = Vec::new();
+        let (candidates, mut alive_kept): (Vec<_>, Vec<_>) =
+            std::mem::take(sessions).into_iter().partition(&selected);
+        let unique = deduplicate_sessions(candidates, &mut summary, &processes);
         let mut to_open = Vec::new();
 
         for mut session in unique {
@@ -1166,7 +1195,7 @@ impl Reopened {
 
 // A reboot takes every tab down, and a terminal that brings its sessions back
 // after one can bring them back empty, as Rex does, so a tab missing after a
-// reboot was not closed by anyone.
+// reboot may need a replacement, just like a tab lost after a witnessed crash.
 fn open_restored_tab(
     adapter: &dyn TerminalAdapter,
     session: &SessionRecord,
@@ -1174,7 +1203,9 @@ fn open_restored_tab(
 ) -> Result<Reopened> {
     match run_in_session_tab(adapter, session, command)? {
         NamedTab::Ran => Ok(Reopened::InATab(named_tab(session).map(str::to_string))),
-        NamedTab::Closed if !session.tab_ended_by_reboot => Ok(Reopened::TabClosed),
+        NamedTab::Closed if !session.tab_ended_by_reboot && session.crashed_by.is_none() => {
+            Ok(Reopened::TabClosed)
+        }
         NamedTab::Closed | NamedTab::Unavailable => adapter
             .open_tab(
                 &session.directory,
@@ -1602,14 +1633,14 @@ fn killed_by(status: std::process::ExitStatus) -> Option<i32> {
 /// its tab is typed back the moment it dies rather than at a settle pass.
 struct ToolWatch {
     exits: process::ExitWatch,
-    watched: HashSet<i32>,
+    watched: HashMap<i32, Option<String>>,
 }
 
 impl ToolWatch {
     fn new() -> Option<Self> {
         process::ExitWatch::new().ok().map(|exits| Self {
             exits,
-            watched: HashSet::new(),
+            watched: HashMap::new(),
         })
     }
 
@@ -1622,48 +1653,135 @@ impl ToolWatch {
             else {
                 continue;
             };
-            if self.watched.insert(pid) && !self.exits.watch(pid) {
-                self.watched.remove(&pid);
+            if let std::collections::hash_map::Entry::Vacant(place) = self.watched.entry(pid)
+                && self.exits.watch(pid)
+            {
+                place.insert(session.pid_started_at);
             }
         }
         Ok(())
     }
 
-    /// The watched tools that exit before `deadline`, as (pid, wait status),
-    /// returned as soon as any does.
-    fn exits_before(&mut self, deadline: Instant) -> Vec<(i32, i32)> {
-        let exits = self
-            .exits
-            .exits(deadline.saturating_duration_since(Instant::now()));
-        for (pid, _) in &exits {
-            self.watched.remove(pid);
-        }
-        exits
+    fn exits_before(
+        &mut self,
+        deadline: Instant,
+    ) -> Vec<(i32, Option<String>, process::ProcessExit)> {
+        self.exits
+            .exits(deadline.saturating_duration_since(Instant::now()))
+            .into_iter()
+            .filter_map(|(pid, exit)| Some((pid, self.watched.remove(&pid)?, exit)))
+            .collect()
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CrashRecovery {
+    Reopen,
+    Manual,
+    TerminalReturn,
+}
+
+fn tab_after_sigkill(session: &SessionRecord, kind: Option<TerminalKind>) -> Result<CrashRecovery> {
+    let processes = ProcessSnapshot::capture()?;
+    if kind.is_some_and(|kind| {
+        !processes
+            .instance_running_since(kind.process_name(), session.shell_pid_started_at.as_deref())
+    }) {
+        return Ok(CrashRecovery::TerminalReturn);
+    }
+    // Rex removes a window before ending its programs. A program that ignores
+    // SIGHUP can then receive SIGKILL during the deliberate close.
+    let still_open = match &session.terminal_tab {
+        Some(tab) if tab.terminal == TerminalKind::Rex => crate::adapters::rex::tab_is_placed(tab)?,
+        _ => session_shell_is_alive(session, &processes),
+    };
+    Ok(if still_open {
+        CrashRecovery::Reopen
+    } else {
+        CrashRecovery::Manual
+    })
 }
 
 // The tab's shell takes its terminal back as the tool dies, so it gets a
 // moment to reach its prompt. Under critical memory pressure the settle pass
 // types the tool back once the pressure eases.
-fn reopen_killed_tool(pid: i32, status: i32) -> Result<()> {
-    use std::os::unix::process::ExitStatusExt;
-    let Some(signal) = killed_by(std::process::ExitStatus::from_raw(status)) else {
+fn reopen_killed_tool(pid: i32, started: Option<&str>, exit: process::ProcessExit) -> Result<()> {
+    let Some(signal) = killed_by(exit.status) else {
         return Ok(());
     };
     let path = paths::sessions_file()?;
+    let matches_exit = |session: &SessionRecord| {
+        session.pid == Some(pid)
+            && session.pid_started_at.as_deref() == started
+            && (session.state == SessionState::Active
+                || (session.state == SessionState::Recoverable && session.restore_pending))
+    };
     let Some(session) = sessions::read_sessions(&path)?
         .into_iter()
-        .find(|session| session.pid == Some(pid) && session.state == SessionState::Active)
+        .find(&matches_exit)
     else {
         return Ok(());
     };
+    log_line(&format!(
+        "{} {} pid={pid} signal={signal} kernel reason={} (exit detail {:#010x})",
+        session.tool,
+        session.session_id,
+        exit.kernel_reason(),
+        exit.detail
+    ))?;
+    let kind = terminal_of(&session, configured_terminal().ok());
+    let recovery = if signal == libc::SIGKILL && !exit.kernel_caused() {
+        tab_after_sigkill(&session, kind)
+    } else {
+        Ok(CrashRecovery::Reopen)
+    };
+    let recovery = recovery.unwrap_or_else(|error| {
+        let _ = log_line(&format!(
+            "could not check the tab of {}: {error:#}",
+            session.session_id
+        ));
+        CrashRecovery::Manual
+    });
+    let recorded = sessions::with_sessions_mut(&path, |sessions| {
+        let Some(record) = sessions
+            .iter_mut()
+            .find(|record| record.session_id == session.session_id && matches_exit(record))
+        else {
+            return Ok(false);
+        };
+        record.mark_recoverable();
+        record.crashed_by = match recovery {
+            CrashRecovery::TerminalReturn => None,
+            CrashRecovery::Reopen | CrashRecovery::Manual => Some(signal),
+        };
+        record.restore_pending = recovery != CrashRecovery::Manual;
+        Ok(true)
+    })?;
+    if !recorded {
+        return Ok(());
+    }
+    match recovery {
+        CrashRecovery::Manual => {
+            return log_line(&format!(
+                "{} {} killed by signal {signal}: its tab was already gone or could not be verified; recover with session-guard restore --all",
+                session.tool, session.session_id
+            ));
+        }
+        CrashRecovery::TerminalReturn => {
+            return log_line(&format!(
+                "{} {} killed by signal {signal}: its terminal went down; waiting for its return",
+                session.tool, session.session_id
+            ));
+        }
+        CrashRecovery::Reopen => {}
+    }
     let left_for_later = |reason: &str| {
         log_line(&format!(
             "{} {} killed by signal {signal}: {reason}, so a later pass restores it",
             session.tool, session.session_id
         ))
     };
-    let Some(kind) = terminal_of(&session, configured_terminal().ok()) else {
+    let Some(kind) = kind else {
         return left_for_later("its terminal is not known");
     };
     if process::memory_pressure_is_critical() {
@@ -1893,7 +2011,6 @@ fn restart_crashed_terminals(
     processes: &ProcessSnapshot,
 ) -> Result<()> {
     use crate::crash_restart::Exit;
-    use std::os::unix::process::ExitStatusExt;
     let configured = configured_terminal().ok();
     let sessions = sessions::read_sessions(&paths::sessions_file()?)?;
     for terminal in terminals_in_use(configured, &sessions) {
@@ -1904,8 +2021,8 @@ fn restart_crashed_terminals(
             restarts.unwatch(pid);
         }
     }
-    for (pid, status) in exits.exits(Duration::ZERO) {
-        let status = std::process::ExitStatus::from_raw(status);
+    for (pid, exit) in exits.exits(Duration::ZERO) {
+        let status = exit.status;
         match restarts.exited(pid, status) {
             Some((terminal, Exit::Crashed)) => log_line(&format!(
                 "{terminal} crashed ({status}); starting it again for its sessions"
@@ -2059,6 +2176,28 @@ fn release_closed_tabs(processes: &ProcessSnapshot) -> Result<usize> {
     })
 }
 
+fn unattempted_crashes(
+    attempted: &mut HashMap<String, i32>,
+    processes: &ProcessSnapshot,
+) -> Result<HashMap<String, i32>> {
+    let terminal = configured_terminal().ok();
+    let mut pending = HashMap::new();
+    for session in sessions::read_sessions(&paths::sessions_file()?)? {
+        if let Some(pid) = session.pid
+            && crashed_out_of_its_tab(&session, processes, terminal_executable(&session, terminal))
+        {
+            pending.insert(session.session_id, pid);
+        }
+    }
+    attempted.retain(|id, pid| pending.get(id) == Some(pid));
+    pending.retain(|id, _| !attempted.contains_key(id));
+    if !pending.is_empty() && process::memory_pressure_is_critical() {
+        return Ok(HashMap::new());
+    }
+    attempted.extend(pending.clone());
+    Ok(pending)
+}
+
 // A tool that died without a SessionEnd while its shell lives on was killed or
 // crashed: closing a tab takes its shell down with it. A shell idle at its
 // prompt gets the restore typed into its own tab; one the user has already put
@@ -2066,13 +2205,13 @@ fn release_closed_tabs(processes: &ProcessSnapshot) -> Result<usize> {
 fn reopen_in_living_tabs(processes: &ProcessSnapshot) -> Result<Vec<SessionRecord>> {
     let path = paths::sessions_file()?;
     let now = chrono::Utc::now();
-    let crashed_in_living_tab =
+    let crashed_in_this_snapshot =
         |session: &SessionRecord| crashed_in_living_tab(session, processes, now);
     let crashed: Vec<SessionRecord> = sessions::read_sessions(&path)?
         .into_iter()
-        .filter(crashed_in_living_tab)
+        .filter(crashed_in_this_snapshot)
         .collect();
-    if crashed.is_empty() {
+    if crashed.is_empty() || process::memory_pressure_is_critical() {
         return Ok(Vec::new());
     }
     let configured = configured_terminal().ok();
@@ -2096,7 +2235,13 @@ fn reopen_in_living_tabs(processes: &ProcessSnapshot) -> Result<Vec<SessionRecor
             .filter(|shell| processes.in_foreground(*shell))
             .and_then(|shell| processes.tty(shell))
         else {
-            released.push(session.session_id);
+            if session.crashed_by.is_none()
+                || session
+                    .shell_pid
+                    .is_some_and(|shell| processes.tty_has_foreground_job(shell))
+            {
+                released.push(session.session_id);
+            }
             continue;
         };
         let command = match restore_line(&path, &session.session_id) {
@@ -2121,9 +2266,12 @@ fn reopen_in_living_tabs(processes: &ProcessSnapshot) -> Result<Vec<SessionRecor
         }
     }
     if !released.is_empty() {
+        let current = ProcessSnapshot::capture()?;
         sessions::with_sessions_mut(&path, |sessions| {
             for session in sessions.iter_mut() {
-                if released.contains(&session.session_id) && crashed_in_living_tab(session) {
+                if released.contains(&session.session_id)
+                    && crashed_in_living_tab(session, &current, now)
+                {
                     session.restore_pending = false;
                 }
             }
@@ -2173,7 +2321,7 @@ fn crashed_in_living_tab(
         && session
             .dead_at
             .is_some_and(|dead_at| (now - dead_at).num_seconds() >= SESSION_END_GRACE_SECS)
-        && ends_its_record_on_every_exit(session)
+        && (session.crashed_by.is_some() || ends_its_record_on_every_exit(session))
         && session_shell_is_alive(session, processes)
 }
 
@@ -2243,11 +2391,29 @@ fn closed_under_running_terminal(
 ) -> bool {
     session.state == SessionState::Recoverable
         && session.restore_pending
+        && session.crashed_by.is_none()
         && session
             .dead_at
             .is_some_and(|dead_at| (now - dead_at).num_seconds() >= SESSION_END_GRACE_SECS)
         && ending_verdict(session, processes, terminal_executable) == EndingVerdict::Retire
         && !session_shell_is_alive(session, processes)
+}
+
+/// A crash took the tool down, then its tab went too, while the terminal that
+/// owned the tab stayed up.
+fn crashed_out_of_its_tab(
+    session: &SessionRecord,
+    processes: &ProcessSnapshot,
+    terminal_executable: Option<&str>,
+) -> bool {
+    session.crashed_by.is_some()
+        && session.state != SessionState::Ending
+        && (session.terminal_tab.is_some() || session.shell_pid.is_some())
+        && !session.held_for_lockout
+        && needs_terminal_restore(session, processes)
+        && terminal_executable.is_some_and(|executable| {
+            processes.instance_running_since(executable, session.shell_pid_started_at.as_deref())
+        })
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -3466,6 +3632,66 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_that_went_after_its_tool_crashed_is_reopened_rather_than_released() {
+        let processes = ProcessSnapshot::capture().unwrap();
+        let terminal = own_executable();
+        let mut closed = ended_session(i32::MAX, "Fri Jan 1 00:00:00 2100");
+        closed.mark_recoverable();
+        let settled = closed.dead_at.unwrap() + chrono::Duration::seconds(SESSION_END_GRACE_SECS);
+        assert!(closed_under_running_terminal(
+            &closed,
+            &processes,
+            Some(&terminal),
+            settled
+        ));
+        assert!(!crashed_out_of_its_tab(
+            &closed,
+            &processes,
+            Some(&terminal)
+        ));
+
+        let mut crashed = closed.clone();
+        crashed.crashed_by = Some(libc::SIGKILL);
+        assert!(!closed_under_running_terminal(
+            &crashed,
+            &processes,
+            Some(&terminal),
+            settled
+        ));
+        assert!(crashed_out_of_its_tab(
+            &crashed,
+            &processes,
+            Some(&terminal)
+        ));
+        assert!(!crashed_out_of_its_tab(
+            &crashed,
+            &processes,
+            Some("no-such-terminal-xyz")
+        ));
+        crashed.held_for_lockout = true;
+        assert!(!crashed_out_of_its_tab(
+            &crashed,
+            &processes,
+            Some(&terminal)
+        ));
+    }
+
+    #[test]
+    fn a_tab_missing_after_its_tool_crashed_reopens_beside_where_it_was() {
+        let mut session = sample(crate::tool("claude"), "abc");
+        session.terminal_tab = Some(rex_tab());
+        session.crashed_by = Some(libc::SIGKILL);
+        let terminal = TabsStandIn {
+            named_tab: NamedTab::Closed,
+            ..TabsStandIn::default()
+        };
+        assert_eq!(
+            open_restored_tab(&terminal, &session, "resume").unwrap(),
+            Reopened::InATab(Some("block:opened".to_string()))
+        );
+    }
+
+    #[test]
     fn only_a_tool_that_always_ends_its_record_counts_as_crashed_in_its_tab() {
         let processes = ProcessSnapshot::capture().unwrap();
         let pid = std::process::id() as i32;
@@ -3499,6 +3725,8 @@ mod tests {
             &processes,
             settled(&editor)
         ));
+        served.crashed_by = Some(libc::SIGKILL);
+        assert!(crashed_in_living_tab(&served, &processes, settled(&served)));
         let mut closed = crashed(crate::tool("claude"));
         closed.shell_pid = Some(i32::MAX);
         assert!(!crashed_in_living_tab(

@@ -57,9 +57,9 @@ fn follow(queue: &ExitWatch, stop: &AtomicBool) -> Result<()> {
                 watch_served_tui(queue, &mut watched, &record);
             }
         }
-        for (pid, status) in queue.exits(Duration::from_secs(1)) {
+        for (pid, exit) in queue.exits(Duration::from_secs(1)) {
             if let Some(started) = watched.remove(&pid)
-                && status == 0
+                && exit.status.success()
             {
                 end_quit_records(&path, pid, &started)?;
             }

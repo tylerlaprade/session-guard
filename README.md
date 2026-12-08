@@ -23,7 +23,7 @@ Supported terminal values:
 | `kitty` | Uses `kitty @ launch --type=tab`. |
 | `wezterm` | Uses `wezterm cli spawn`. |
 | `alacritty` | Alacritty has no tab control API, so restores open new windows. |
-| `rex` | Types the restore into the tab Rex brought back after the crash. When that tab is busy, opens a new tab beside it in the Rex session that holds it, with `rex window new`, and after a reboot that left the tab out, opens one in the Rex session that held it; a session never seen in a Rex tab gets a Rex session of its own, labeled after the folder, with `rex new`. Needs no window, so a Screen Time lockout or a locked screen does not hold it. `rex` comes from PATH, or else from the app LaunchServices knows by its bundle id, which each session-guard process asks once and again only if that file goes away. |
+| `rex` | Types the restore into the tab Rex brought back after the crash. When that tab is busy, opens a new tab beside it in the Rex session that holds it, with `rex window new`, and when the tab disappears after a reboot or a witnessed tool crash, opens one in the Rex session that held it; a session never seen in a Rex tab gets a Rex session of its own, labeled after the folder, with `rex new`. Needs no window, so a Screen Time lockout or a locked screen does not hold it. `rex` comes from PATH, or else from the app LaunchServices knows by its bundle id, which each session-guard process asks once and again only if that file goes away. |
 
 ## Commands
 
@@ -220,19 +220,27 @@ pending recovery.
 
 A tab can also die without a SessionEnd reaching session-guard, when a tool is
 killed along with its tab or its hook fails. The daemon judges those deaths by the same
-aftermath as a SessionEnd once the ten-second grace has passed. If the terminal
-instance that owned the tab is still running, the user ended it: the record stops waiting for a relaunch and stays recoverable
-through `restore --all` until it expires.
+aftermath as a SessionEnd once the ten-second grace has passed. When the terminal that owned the tab
+stays up and the daemon saw no crash, the record stops waiting for a relaunch.
+You can still recover it with `restore --all` until the record expires.
 
 A tool can also die alone, killed for memory or crashed, while its tab stays
 open. The daemon watches every live tool's process through the kernel (kqueue's
 process exit notice, which reports the exit status of a process it did not
 start), so it learns of the death the moment it happens. When the tool was
-killed by a signal that only memory pressure, a crash, or `kill -9` sends (KILL,
+killed by one of the signals the daemon watches for crashes (KILL,
 SEGV, BUS, ABRT, ILL, FPE, TRAP, SYS) and its shell is back at its prompt within
 two seconds, the daemon types the session's restore into that shell's own tab,
 found by its tty, with the same continuation and lost-message handling as any
-restore. A closed tab's SIGHUP, and SIGINT and SIGTERM, are stops. To kill a
+restore. If the tab disappears before the daemon can resume the tool, the
+daemon remembers the crash and opens a replacement tab. Rex can also send
+SIGKILL when closing a pane. If macOS gives no cause for SIGKILL, the daemon
+checks whether Rex still shows the pane, or whether the shell is still alive
+in another terminal. If the tab is already gone under a running terminal, or
+the check fails, `session-guard restore --all` can recover it. Its log records the
+tool's PID, signal and any kernel exit detail for memory, code signing or
+executable decryption. An unclassified SIGKILL has no sender attached to it.
+A closed tab's SIGHUP, and SIGINT and SIGTERM, are stops. To kill a
 session on purpose with `kill -9`, such as a runaway one, first run
 `session-guard forget <pid>` with its tool's pid. That ends the session as an
 exit would, so its kill is not undone. Typing into
@@ -557,9 +565,9 @@ ships, names no block, so it gets a Rex session of its own.
 
 A block the running server no longer has was closed, because the server brings
 every block back after a crash, so its session retires instead of reopening.
-A reboot is the exception: it took every tab down, so a session whose block did
-not come back reopens in a new tab in the Rex session that held the block, or
-in a Rex session of its own when Rex no longer has that one.
+The daemon opens a replacement tab if a reboot took the block down or if it
+saw the tool crash before the block disappeared. It opens that tab in the Rex
+session that held the block, or in a new Rex session if the old one is gone.
 This settles the one end the server's exit leaves in doubt. The server exits
 about ten seconds after its last session and its last client connection close,
 just when the daemon settles that session's end, so closing the last session
