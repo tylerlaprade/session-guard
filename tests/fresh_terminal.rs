@@ -104,39 +104,25 @@ impl Terminal {
             output: String::new(),
             helpers: Vec::new(),
         };
-        std::os::unix::fs::symlink("/bin/sleep", terminal.bin("session-guard-stub")).unwrap();
-        let daemon = terminal
-            .command("session-guard-stub", &["60"])
+        let input = std::ffi::CString::new(
+            terminal
+                .home
+                .path()
+                .join("daemon")
+                .as_os_str()
+                .as_encoded_bytes(),
+        )
+        .unwrap();
+        assert_eq!(unsafe { libc::mkfifo(input.as_ptr(), 0o600) }, 0);
+        let daemon = Command::new("/bin/cat")
+            .arg0("session-guard")
+            .arg("daemon")
+            .current_dir(terminal.home.path())
             .spawn()
             .unwrap();
         fs::write(config.join("daemon.pid"), format!("{}\n", daemon.id())).unwrap();
         terminal.helpers.push(daemon);
         terminal
-    }
-
-    fn bin(&self, name: &str) -> std::path::PathBuf {
-        self.home.path().join("bin").join(name)
-    }
-
-    fn command(&self, name: &str, args: &[&str]) -> Command {
-        let root = self.home.path();
-        let mut command = Command::new(self.bin(name));
-        command
-            .args(args)
-            .env("HOME", root)
-            .env("ZDOTDIR", root)
-            .env("SHELL", "/bin/zsh")
-            .env("CLAUDE_CONFIG_DIR", root.join(".claude"))
-            .env("CODEX_HOME", root.join(".codex"))
-            .env("TERM_PROGRAM", "ghostty")
-            .env(
-                "PATH",
-                format!(
-                    "{}:/usr/bin:/bin:/usr/sbin:/sbin",
-                    root.join("bin").display()
-                ),
-            );
-        command
     }
 
     fn open_tab(&mut self, queued: &[u8]) {

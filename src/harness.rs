@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 /// What a discovered session tells us: its id, its working directory, and when
 /// it was last active.
 pub type SessionMetadata = (String, PathBuf, DateTime<Utc>);
+pub type MetadataReader = fn(&Path) -> Result<Option<SessionMetadata>>;
 
 // The tools run hooks with whatever PATH launched them, which lacks the login
 // PATH when a terminal starts the tool directly, so installs replace this
@@ -128,6 +129,19 @@ pub const GROK_HOOKS: &[HookEvent] = &[
     },
 ];
 
+pub const START_STOP_HOOKS: &[HookEvent] = &[
+    HookEvent {
+        event: "SessionStart",
+        matcher: None,
+        action: Register,
+    },
+    HookEvent {
+        event: "Stop",
+        matcher: None,
+        action: Register,
+    },
+];
+
 pub const CODEX_ACTIVITY_HOOKS: &[HookEvent] = &[
     HookEvent {
         event: "UserPromptSubmit",
@@ -209,6 +223,7 @@ pub enum Integration {
     /// Hook arrays inside a JSON settings file.
     JsonSettings {
         path: ToolPath,
+        namespace: Option<&'static str>,
         retired_toml: Option<&'static str>,
         events: &'static [HookEvent],
         register: &'static str,
@@ -241,8 +256,9 @@ pub enum Discovery {
     /// Recursive `*.jsonl` transcripts under the harness home.
     Jsonl {
         root: &'static [&'static str],
-        /// Session id from a transcript's file stem, when the name carries it.
-        session_id_from_stem: fn(&str) -> Option<String>,
+        /// Session id from the native transcript path.
+        session_id_from_path: fn(&Path) -> Option<String>,
+        metadata: Option<MetadataReader>,
         /// Optional gate: reject transcripts that never held a terminal tab.
         accept: Option<fn(&Path, &str) -> bool>,
     },
@@ -309,6 +325,7 @@ pub struct Harness {
     pub is_unused_spare: Option<fn(&Path, &str) -> bool>,
     /// Environment variable a live session exports carrying its own id.
     pub session_id_env: Option<&'static str>,
+    pub accept_hook_process: Option<fn(i32) -> bool>,
     pub thread_server: Option<ThreadServer>,
     /// Recognizes the harness's own process. Defaults to matching `binary`
     /// against the executable name when the harness needs nothing cleverer.
@@ -338,10 +355,12 @@ pub static HARNESSES: &[Harness] = &[
         resume: "claude --resume {session_id}",
         discovery: Discovery::Jsonl {
             root: &["projects"],
-            session_id_from_stem: |stem| Some(stem.to_string()),
+            session_id_from_path: |path| Some(path.file_stem()?.to_str()?.to_string()),
+            metadata: None,
             accept: None,
         },
         integration: Integration::JsonSettings {
+            namespace: None,
             retired_toml: None,
             path: ToolPath {
                 env: Some("CLAUDE_CONFIG_DIR"),
@@ -353,6 +372,7 @@ pub static HARNESSES: &[Harness] = &[
             deregister: CLAUDE_DEREGISTER,
         },
         session_id_env: Some("CLAUDE_CODE_SESSION_ID"),
+        accept_hook_process: None,
         thread_server: None,
         identifies_process: Some(crate::scan::is_claude_session_process),
         session_id_from_process: Some(crate::scan::claude_session_id_from_process),
@@ -381,15 +401,18 @@ pub static HARNESSES: &[Harness] = &[
         discovery: Discovery::Jsonl {
             root: &["sessions"],
             // `rollout-<timestamp>-<uuid>.jsonl`: the id is the trailing uuid.
-            session_id_from_stem: |stem| {
+            session_id_from_path: |path| {
+                let stem = path.file_stem()?.to_str()?;
                 stem.len()
                     .checked_sub(36)
                     .and_then(|start| stem.get(start..))
                     .map(ToOwned::to_owned)
             },
+            metadata: None,
             accept: Some(crate::transcripts::codex_rollout_has_terminal_frontend),
         },
         integration: Integration::JsonSettings {
+            namespace: None,
             retired_toml: Some("config.toml"),
             path: ToolPath {
                 env: Some("CODEX_HOME"),
@@ -401,6 +424,7 @@ pub static HARNESSES: &[Harness] = &[
             deregister: CODEX_DEREGISTER,
         },
         session_id_env: Some("CODEX_THREAD_ID"),
+        accept_hook_process: None,
         thread_server: Some(ThreadServer {
             is_server: crate::codex_server::is_server,
             serving: crate::codex_server::serving,
@@ -447,6 +471,7 @@ pub static HARNESSES: &[Harness] = &[
             deregister: GROK_DEREGISTER,
         },
         session_id_env: Some("GROK_SESSION_ID"),
+        accept_hook_process: None,
         thread_server: None,
         identifies_process: None,
         session_id_from_process: None,
@@ -483,6 +508,7 @@ pub static HARNESSES: &[Harness] = &[
             retired: &["../../plugin/session-guard.js"],
         },
         session_id_env: None,
+        accept_hook_process: None,
         thread_server: None,
         identifies_process: None,
         session_id_from_process: None,
@@ -490,7 +516,250 @@ pub static HARNESSES: &[Harness] = &[
         install_note: None,
         background: None,
     },
+    Harness {
+        id: "muse",
+        activity_hooks: &[],
+        was_working: None,
+        observe_activity: None,
+        lost_message: None,
+        continues_with: None,
+        display_name: "Muse Code",
+        binary: "muse",
+        home: ToolPath {
+            env: Some("XDG_DATA_HOME"),
+            default: &[".local", "share"],
+            suffix: &["muse"],
+        },
+        resume: "muse resume {session_id}",
+        discovery: Discovery::Jsonl {
+            root: &["sessions"],
+            session_id_from_path: |path| {
+                (path.file_name()?.to_str()? == "session.jsonl")
+                    .then(|| path.parent()?.file_name()?.to_str().map(ToOwned::to_owned))?
+            },
+            metadata: Some(crate::transcripts::read_muse_metadata),
+            accept: Some(crate::transcripts::muse_has_terminal_frontend),
+        },
+        integration: Integration::JsonSettings {
+            path: ToolPath {
+                env: Some("XDG_CONFIG_HOME"),
+                default: &[".config"],
+                suffix: &["muse", "settings.json"],
+            },
+            namespace: None,
+            retired_toml: None,
+            events: START_STOP_HOOKS,
+            register: "@SESSION_GUARD@ register --tool muse --pid \"$PPID\"",
+            deregister: "@SESSION_GUARD@ deregister",
+        },
+        session_id_env: Some("MUSE_SESSION_ID"),
+        accept_hook_process: Some(muse_accepts_hook),
+        thread_server: None,
+        identifies_process: Some(muse_process),
+        session_id_from_process: None,
+        is_unused_spare: None,
+        install_note: Some("Muse Code reloads its hooks when a session starts or resumes."),
+        background: None,
+    },
+    Harness {
+        id: "antigravity",
+        activity_hooks: &[],
+        was_working: None,
+        observe_activity: None,
+        lost_message: None,
+        continues_with: None,
+        display_name: "Antigravity",
+        binary: "agy",
+        home: ToolPath {
+            env: None,
+            default: &[".gemini", "antigravity-cli"],
+            suffix: &[],
+        },
+        resume: "agy --conversation {session_id}",
+        discovery: Discovery::Jsonl {
+            root: &["brain"],
+            session_id_from_path: |path| {
+                (path.file_name()?.to_str()? == "transcript.jsonl").then(|| {
+                    path.parent()?
+                        .parent()?
+                        .parent()?
+                        .file_name()?
+                        .to_str()
+                        .map(ToOwned::to_owned)
+                })?
+            },
+            metadata: Some(crate::transcripts::read_antigravity_metadata),
+            accept: None,
+        },
+        integration: Integration::JsonSettings {
+            path: ToolPath {
+                env: None,
+                default: &[".gemini", "config"],
+                suffix: &["hooks.json"],
+            },
+            namespace: Some("session-guard"),
+            retired_toml: None,
+            events: START_STOP_HOOKS,
+            register: "@SESSION_GUARD@ register --tool antigravity --pid \"$PPID\"",
+            deregister: "@SESSION_GUARD@ deregister",
+        },
+        session_id_env: None,
+        accept_hook_process: Some(antigravity_accepts_hook),
+        thread_server: None,
+        identifies_process: Some(antigravity_process),
+        session_id_from_process: None,
+        is_unused_spare: None,
+        install_note: None,
+        background: None,
+    },
 ];
+
+fn muse_process(process: &ProcInfo) -> bool {
+    if !process.command.contains("muse") {
+        return false;
+    }
+    let arguments = crate::process::process_arguments(process.pid);
+    let program = arguments
+        .as_ref()
+        .and_then(|arguments| arguments.first())
+        .and_then(|name| Path::new(name).file_name())
+        .and_then(|name| name.to_str());
+    program.is_some_and(|name| name == "muse" || name.starts_with("muse-bin-"))
+}
+
+fn antigravity_process(process: &ProcInfo) -> bool {
+    if !process.command.contains("agy") {
+        return false;
+    }
+    let arguments = crate::process::process_arguments(process.pid);
+    let program = arguments
+        .as_ref()
+        .and_then(|arguments| arguments.first())
+        .and_then(|name| Path::new(name).file_name())
+        .and_then(|name| name.to_str());
+    program == Some("agy")
+}
+
+fn interactive_arguments(
+    arguments: &[String],
+    commands: &[&str],
+    values: &[&str],
+    headless: &[&str],
+) -> bool {
+    let mut arguments = arguments.iter().skip(1);
+    while let Some(argument) = arguments.next() {
+        let name = argument
+            .split_once('=')
+            .map_or(argument.as_str(), |(name, _)| name);
+        if headless.contains(&name) {
+            return false;
+        }
+        if argument == "--" {
+            return true;
+        }
+        if argument.starts_with('-') {
+            if values.contains(&name) && !argument.contains('=') {
+                let _ = arguments.next();
+            }
+        } else {
+            return !commands.contains(&argument.as_str());
+        }
+    }
+    true
+}
+
+fn muse_accepts_hook(pid: i32) -> bool {
+    crate::process::process_arguments(pid).is_some_and(|arguments| {
+        arguments
+            .first()
+            .and_then(|program| Path::new(program).file_name())
+            .and_then(|program| program.to_str())
+            .is_some_and(|program| program == "muse" || program.starts_with("muse-bin-"))
+            && muse_accepts_arguments(&arguments)
+    })
+}
+
+fn muse_accepts_arguments(arguments: &[String]) -> bool {
+    !arguments.get(1).is_some_and(|argument| {
+        matches!(
+            argument.as_str(),
+            "exec"
+                | "serve"
+                | "acp"
+                | "schema"
+                | "sessions"
+                | "session-message"
+                | "auth"
+                | "usage"
+                | "login"
+                | "logout"
+                | "config"
+                | "export"
+                | "trace"
+                | "skills"
+                | "plugins"
+                | "mcp"
+                | "sandbox"
+                | "init"
+                | "model-profile"
+                | "voice"
+                | "attach"
+        )
+    })
+}
+
+fn antigravity_accepts_hook(pid: i32) -> bool {
+    crate::process::process_arguments(pid).is_some_and(|arguments| {
+        arguments
+            .first()
+            .and_then(|program| Path::new(program).file_name())
+            .is_some_and(|program| program == "agy")
+            && antigravity_accepts_arguments(&arguments)
+    })
+}
+
+fn antigravity_accepts_arguments(arguments: &[String]) -> bool {
+    interactive_arguments(
+        arguments,
+        &[
+            "acp",
+            "models",
+            "conversations",
+            "usage",
+            "update",
+            "mcp",
+            "plugin",
+            "plugins",
+            "help",
+            "install",
+            "remote-control",
+            "agents",
+            "agent",
+            "changelog",
+            "mic-serve",
+        ],
+        &[
+            "--model",
+            "--effort",
+            "--agent",
+            "--settings",
+            "--add-dir",
+            "--project",
+            "--conversation",
+            "--resume",
+            "-r",
+            "--mode",
+            "--log-file",
+            "--prompt-interactive",
+            "-i",
+            "--output-format",
+            "--input-format",
+            "--json-schema",
+            "--print-timeout",
+        ],
+        &["--print", "-p", "--prompt"],
+    )
+}
 
 impl Harness {
     /// Whether this process is an instance of the harness.
@@ -529,6 +798,7 @@ pub static EDITOR: Harness = Harness {
     discovery: Discovery::Opaque,
     integration: Integration::ProcessScan,
     session_id_env: None,
+    accept_hook_process: None,
     thread_server: None,
     identifies_process: Some(crate::scan::is_editor_process),
     session_id_from_process: None,
@@ -643,6 +913,51 @@ mod tests {
 
     #[test]
     fn name_list_reads_as_a_sentence() {
-        assert_eq!(name_list(), "Claude Code, Codex, Grok, or OpenCode");
+        assert_eq!(
+            name_list(),
+            "Claude Code, Codex, Grok, OpenCode, Muse Code, or Antigravity"
+        );
+    }
+
+    #[test]
+    fn native_hook_modes_preserve_prompt_and_option_boundaries() {
+        let arguments = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(super::muse_accepts_arguments(&arguments(&[
+            "muse",
+            "Please explain exec and usage"
+        ])));
+        for arguments in [
+            arguments(&["muse", "--provider", "echo", "exec"]),
+            arguments(&["muse", "--provider=echo", "serve"]),
+            arguments(&["muse", "--", "exec"]),
+            arguments(&["muse", "resume", "session-id"]),
+        ] {
+            assert!(super::muse_accepts_arguments(&arguments), "{arguments:?}");
+        }
+        for command in ["exec", "serve", "acp", "sessions", "attach"] {
+            assert!(!super::muse_accepts_arguments(&arguments(&[
+                "muse",
+                command,
+                "--provider",
+                "echo"
+            ])));
+        }
+        assert!(super::antigravity_accepts_arguments(&arguments(&[
+            "agy",
+            "--prompt-interactive",
+            "usage"
+        ])));
+        assert!(!super::antigravity_accepts_arguments(&arguments(&[
+            "agy",
+            "--print=probe"
+        ])));
+        assert!(!super::antigravity_accepts_arguments(&arguments(&[
+            "agy", "acp"
+        ])));
     }
 }

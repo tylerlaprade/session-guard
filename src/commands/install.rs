@@ -6,10 +6,17 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub fn run(terminal: TerminalKind) -> Result<()> {
+    run_with_readers(terminal, &running_readers()?)
+}
+
+pub(crate) fn run_with_readers(terminal: TerminalKind, readers: &[(i32, String)]) -> Result<()> {
     ensure_terminal_available(terminal)?;
+    stop_previous_daemon(readers)?;
 
     let config_dir = paths::config_dir()?;
     fs::create_dir_all(&config_dir)
@@ -18,10 +25,10 @@ pub fn run(terminal: TerminalKind) -> Result<()> {
         .context("failed to write terminal choice")?;
     sessions_store_init()?;
 
-    let hook_report = commands::install_hooks::install_all()?;
-
     write_launch_agent()?;
     load_launch_agent(&paths::launch_agent_plist()?)?;
+    wait_for_current_daemon(readers)?;
+    let hook_report = commands::install_hooks::install_all()?;
 
     println!("session-guard installed");
     println!("Terminal: {terminal}");
@@ -121,7 +128,6 @@ fn xml_escape(value: &str) -> String {
 }
 
 fn load_launch_agent(plist: &Path) -> Result<()> {
-    let _ = Command::new("launchctl").arg("unload").arg(plist).status();
     let status = Command::new("launchctl")
         .arg("load")
         .arg(plist)
@@ -133,4 +139,105 @@ fn load_launch_agent(plist: &Path) -> Result<()> {
     }
 
     Ok(())
+}
+
+pub(crate) fn running_readers() -> Result<Vec<(i32, String)>> {
+    let current = std::env::current_exe()?;
+    let home = paths::home_dir()?;
+    let mut readers = Vec::new();
+    for candidate in process::list_processes()? {
+        if !candidate.command.contains("session-guard")
+            && !current
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| candidate.command.contains(name))
+        {
+            continue;
+        }
+        let Some(arguments) = process::process_arguments(candidate.pid) else {
+            continue;
+        };
+        let executable = arguments
+            .first()
+            .and_then(|value| Path::new(value).file_name());
+        if arguments.get(1).map(String::as_str) != Some("daemon")
+            || !(executable == current.file_name()
+                || executable.is_some_and(|name| name == "session-guard"))
+        {
+            continue;
+        }
+        let [owner_home] = process::process_environment_variables(candidate.pid, ["HOME"]);
+        if owner_home.as_deref().map(Path::new) != Some(home.as_path()) {
+            continue;
+        }
+        readers.push((
+            candidate.pid,
+            process::process_start_identity(candidate.pid)?,
+        ));
+    }
+    Ok(readers)
+}
+
+pub(crate) fn launch_agent_loaded() -> Result<bool> {
+    let job = format!("gui/{}/com.tylerlaprade.session-guard", unsafe {
+        libc::geteuid()
+    });
+    Ok(Command::new("launchctl")
+        .args(["print", &job])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("failed to inspect the installed session-guard LaunchAgent")?
+        .success())
+}
+
+fn stop_previous_daemon(readers: &[(i32, String)]) -> Result<()> {
+    if launch_agent_loaded()? {
+        let status = Command::new("launchctl")
+            .arg("unload")
+            .arg(paths::launch_agent_plist()?)
+            .status()?;
+        if !status.success() {
+            anyhow::bail!("could not unload the previous daemon; hooks were not changed");
+        }
+    }
+    for (pid, started) in readers {
+        match process::process_identity_status(*pid, started) {
+            process::ProcessIdentityStatus::Gone => {}
+            process::ProcessIdentityStatus::Unknown => {
+                anyhow::bail!("could not verify previous daemon {pid}; hooks were not changed")
+            }
+            process::ProcessIdentityStatus::Alive => {
+                if unsafe { libc::kill(*pid, libc::SIGTERM) } != 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::ESRCH) {
+                        return Err(error.into());
+                    }
+                }
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while readers.iter().any(|(pid, started)| {
+        process::process_identity_status(*pid, started) != process::ProcessIdentityStatus::Gone
+    }) {
+        if Instant::now() >= deadline {
+            anyhow::bail!("previous daemon has not stopped; hooks were not changed");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+fn wait_for_current_daemon(previous: &[(i32, String)]) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if commands::daemon::reader_is_ready(previous)? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!("the new daemon did not start; new hooks were not published");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }

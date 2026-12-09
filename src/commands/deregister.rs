@@ -73,15 +73,35 @@ pub(crate) fn end_from_hook(
     last_sessions_path: &Path,
     record: &SessionRecord,
 ) -> Result<()> {
-    if record.shell_pid.is_none() {
-        return remember_and_deregister(sessions_path, last_sessions_path, record);
-    }
+    end_owned_record(
+        sessions_path,
+        last_sessions_path,
+        record,
+        record.shell_pid.is_none(),
+    )
+}
+
+pub(crate) fn end_owned_record(
+    sessions_path: &Path,
+    last_sessions_path: &Path,
+    record: &SessionRecord,
+    retire: bool,
+) -> Result<()> {
     sessions::with_sessions_mut(sessions_path, |sessions| {
-        if let Some(session) = sessions
-            .iter_mut()
-            .find(|session| session.session_id == record.session_id)
-        {
-            session.mark_ending();
+        let Some(index) = sessions.iter().position(|session| {
+            session.session_id == record.session_id
+                && session.pid == record.pid
+                && session.pid_started_at == record.pid_started_at
+        }) else {
+            return Ok(());
+        };
+        if retire {
+            if let Some(last_session) = LastSessionRecord::from_session(&sessions[index]) {
+                last_sessions::remember(last_sessions_path, last_session)?;
+            }
+            sessions.remove(index);
+        } else {
+            sessions[index].mark_ending();
         }
         Ok(())
     })
@@ -191,6 +211,23 @@ mod tests {
         assert_eq!(sessions[0].state, SessionState::Ending);
         assert!(sessions[0].ending_at.is_some());
         assert!(!last_sessions_path.exists());
+    }
+
+    #[test]
+    fn a_previous_owners_exit_cannot_end_the_resumed_session() {
+        for retire in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let sessions_path = directory.path().join("sessions.json");
+            let last_path = directory.path().join("last.json");
+            let previous = record_with_shell(Some(20), Some("previous-shell".to_string()));
+            let mut current = previous.clone();
+            current.pid = Some(11);
+            current.pid_started_at = Some("new-owner".to_string());
+            sessions::register(&sessions_path, current.clone()).unwrap();
+            end_owned_record(&sessions_path, &last_path, &previous, retire).unwrap();
+            assert_eq!(sessions::read_sessions(&sessions_path).unwrap(), [current]);
+            assert!(!last_path.exists());
+        }
     }
 
     #[test]

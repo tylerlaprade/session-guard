@@ -1,6 +1,6 @@
 # session-guard
 
-`session-guard` tracks active Claude Code, Codex CLI, Grok, and OpenCode
+`session-guard` tracks active Claude Code, Codex CLI, Grok, OpenCode, Muse Code, and Antigravity
 sessions, along with Helix, Vim, and Neovim editors opened at a shell prompt,
 and restores them after a macOS crash or reboot.
 
@@ -48,7 +48,7 @@ right session. The selected terminal is stored in
 
 ## Recovery Model
 
-Hook identity comes from the JSON payload Claude Code, Codex, and Grok provide
+Native command hooks provide session identity through JSON
 on stdin, and from runner-injected environment variables when those are set.
 The installed hook commands store the tool PID, the parent shell PID, and each
 PID's process start time (`ps lstart`) when the hook process can derive them.
@@ -109,6 +109,24 @@ at `~/.config/opencode/plugin/session-guard.js`, which OpenCode 2 rejects.
 Restores run `opencode --session <id>`; session ids are stable across resume.
 OpenCode keeps sessions in sqlite, so the transcript fallback does not cover
 it.
+
+Muse Code installs startup and stop registration in its native
+`~/.config/muse/settings.json`, preserving its model and other settings.
+Its retained log names the canonical session in `stream.id`; individual
+event IDs are separate. Antigravity installs its named startup and stop
+hooks in `~/.gemini/config/hooks.json`, and uses `conversationId` for identity.
+Headless commands and protocol servers do not register as terminal tabs.
+Restores run `muse resume <id>` or `agy --conversation <id>`.
+Antigravity transcript discovery gets the workspace from exact conversation
+IDs in its native `history.jsonl`; trajectories without a known workspace
+remain unavailable to transcript-only discovery. Native history order settles
+resumes, and conflicting entries for the same history item remain unknown.
+
+These integrations use witnessed process crashes for automatic recovery.
+Muse's SessionEnd can mean an idle unload, and Antigravity has no SessionEnd
+hook, so neither integration treats a missing end as a crash. Restoring a
+terminal reopens its retained conversation. The harness controls replaying
+unfinished work; these integrations send no synthetic continuation prompt.
 
 The Codex desktop app, its scheduled automations, `codex exec`, and subagents
 run through the same codex core and fire the same hooks, but their threads

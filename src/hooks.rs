@@ -107,10 +107,21 @@ fn install_with(tool: Tool, path: &Path, binary: &Binary) -> Result<HookChange> 
             register,
             deregister,
             retired_toml,
+            namespace,
             ..
         } => {
-            let mut change =
-                install_json_hooks(path, &with_activity(events), register, deregister, binary)?;
+            let mut change = if let Some(namespace) = namespace {
+                install_named_json_hooks(
+                    path,
+                    namespace,
+                    &with_activity(events),
+                    register,
+                    deregister,
+                    binary,
+                )?
+            } else {
+                install_json_hooks(path, &with_activity(events), register, deregister, binary)?
+            };
             if let Some(retired) = retired_toml {
                 change.changed |= remove_toml_hooks(&path.with_file_name(retired))?.changed;
             }
@@ -152,8 +163,17 @@ fn install_with(tool: Tool, path: &Path, binary: &Binary) -> Result<HookChange> 
 pub fn installed(tool: Tool) -> Result<bool> {
     Ok(match &tool.spec().integration {
         Integration::JsonSettings {
-            path, retired_toml, ..
-        } => json_hooks_installed(&path.resolve()?, *retired_toml)?,
+            path,
+            retired_toml,
+            namespace,
+            ..
+        } => match namespace {
+            Some(namespace) => {
+                named_json_hook_commands(&read_json_config(&path.resolve()?)?, namespace)
+                    .any(is_own_hook)
+            }
+            None => json_hooks_installed(&path.resolve()?, *retired_toml)?,
+        },
         Integration::ScriptDir {
             path,
             manifest_name,
@@ -200,8 +220,16 @@ pub fn remove(tool: Tool) -> Result<HookChange> {
 
 fn remove_with(tool: Tool, path: &Path) -> Result<HookChange> {
     match &tool.spec().integration {
-        Integration::JsonSettings { retired_toml, .. } => {
-            let mut change = remove_json_hooks(path)?;
+        Integration::JsonSettings {
+            retired_toml,
+            namespace,
+            ..
+        } => {
+            let mut change = if let Some(namespace) = namespace {
+                remove_named_json_hooks(path, namespace)?
+            } else {
+                remove_json_hooks(path)?
+            };
             if let Some(retired) = retired_toml {
                 change.changed |= remove_toml_hooks(&path.with_file_name(retired))?.changed;
             }
@@ -292,6 +320,89 @@ fn install_json_hooks(
         write_json_config(path, &root)?;
     }
 
+    Ok(HookChange { changed })
+}
+
+fn named_json_hook_commands<'a>(
+    root: &'a JsonValue,
+    namespace: &str,
+) -> impl Iterator<Item = &'a str> {
+    root.get(namespace)
+        .and_then(JsonValue::as_object)
+        .into_iter()
+        .flat_map(|events| events.values())
+        .filter_map(JsonValue::as_array)
+        .flatten()
+        .filter_map(|handler| handler.get("command").and_then(JsonValue::as_str))
+}
+
+fn install_named_json_hooks(
+    path: &Path,
+    namespace: &str,
+    events: &[HookEvent],
+    register: &str,
+    deregister: &str,
+    binary: &Binary,
+) -> Result<HookChange> {
+    let mut root = read_json_config(path)?;
+    let before = root.clone();
+    let hooks = json_object_mut(&mut root, "JSON hook root")?
+        .entry(namespace.to_string())
+        .or_insert_with(|| json!({}));
+    let hooks = json_object_mut(hooks, "named JSON hooks")?;
+    let rendered = rendered_hooks(events, register, deregister, binary);
+    for value in hooks.values_mut().filter_map(JsonValue::as_array_mut) {
+        value.retain(|handler| {
+            !handler
+                .get("command")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|command| {
+                    is_own_hook(command) && !rendered.iter().any(|(_, current)| current == command)
+                })
+        });
+    }
+    for (event, command) in rendered {
+        let handlers = hooks
+            .entry(event.event.to_string())
+            .or_insert_with(|| json!([]));
+        let handlers = json_array_mut(handlers, event.event)?;
+        if !handlers
+            .iter()
+            .any(|handler| handler.get("command").and_then(JsonValue::as_str) == Some(&command))
+        {
+            handlers.push(json!({"type":"command", "command":command}));
+        }
+    }
+    let changed = root != before;
+    if changed {
+        write_json_config(path, &root)?;
+    }
+    Ok(HookChange { changed })
+}
+
+fn remove_named_json_hooks(path: &Path, namespace: &str) -> Result<HookChange> {
+    let mut root = read_json_config(path)?;
+    let before = root.clone();
+    if let Some(events) = root.get_mut(namespace).and_then(JsonValue::as_object_mut) {
+        for handlers in events.values_mut().filter_map(JsonValue::as_array_mut) {
+            handlers.retain(|handler| {
+                !handler
+                    .get("command")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(is_own_hook)
+            });
+        }
+        events.retain(|_, value| !value.as_array().is_some_and(Vec::is_empty));
+        if events.is_empty() {
+            root.as_object_mut()
+                .expect("named JSON hook root")
+                .remove(namespace);
+        }
+    }
+    let changed = root != before;
+    if changed {
+        write_json_config(path, &root)?;
+    }
     Ok(HookChange { changed })
 }
 
@@ -1375,5 +1486,70 @@ SessionEnd = [{{ hooks = [{{ type = 'command', command = '{OLD_CODEX_DEREGISTER_
         let contents = fs::read_to_string(&toml_path).unwrap();
         install_at(crate::tool("codex"), &dir.path().join("hooks.json")).unwrap();
         assert_eq!(fs::read_to_string(&toml_path).unwrap(), contents);
+    }
+
+    #[test]
+    fn antigravity_named_hooks_preserve_other_names_and_user_handlers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("hooks.json");
+        let original = json!({
+            "other-hook": {"Stop": [{"command": "echo other"}]},
+            "session-guard": {"Stop": [{"command": "echo user"}]}
+        });
+        fs::write(&path, original.to_string()).unwrap();
+        assert!(
+            install_at(crate::tool("antigravity"), &path)
+                .unwrap()
+                .changed
+        );
+        assert!(
+            !install_at(crate::tool("antigravity"), &path)
+                .unwrap()
+                .changed
+        );
+        let installed = read_json_config(&path).unwrap();
+        assert_eq!(installed["other-hook"], original["other-hook"]);
+        assert_eq!(
+            installed["session-guard"]["Stop"][0],
+            original["session-guard"]["Stop"][0]
+        );
+        assert!(
+            installed["session-guard"]["SessionStart"][0]
+                .get("command")
+                .is_some()
+        );
+        assert!(installed["session-guard"].get("SessionEnd").is_none());
+        assert!(
+            remove_at(crate::tool("antigravity"), &path)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(read_json_config(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn muse_hooks_keep_native_preferences_and_do_not_treat_unload_as_exit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let original =
+            json!({"model":"muse-ember-1.1", "model_reasoning_efforts":{"muse-ember-1.1":"max"}});
+        fs::write(&path, original.to_string()).unwrap();
+        assert!(install_at(crate::tool("muse"), &path).unwrap().changed);
+        assert!(!install_at(crate::tool("muse"), &path).unwrap().changed);
+        let installed = read_json_config(&path).unwrap();
+        assert_eq!(installed["model"], original["model"]);
+        assert_eq!(
+            installed["model_reasoning_efforts"],
+            original["model_reasoning_efforts"]
+        );
+        assert!(installed["hooks"].get("SessionEnd").is_none());
+        assert!(remove_at(crate::tool("muse"), &path).unwrap().changed);
+        let removed = read_json_config(&path).unwrap();
+        assert_eq!(removed["model"], original["model"]);
+        assert_eq!(
+            removed["model_reasoning_efforts"],
+            original["model_reasoning_efforts"]
+        );
+        assert_eq!(json_hook_commands(&removed).count(), 0);
     }
 }

@@ -5,6 +5,10 @@ use crate::process;
 use anyhow::Result;
 
 pub fn run() -> Result<()> {
+    let readers = super::install::running_readers()?;
+    if !readers.is_empty() || super::install::launch_agent_loaded()? {
+        return super::install::run_with_readers(super::daemon::configured_terminal()?, &readers);
+    }
     for line in install_all()? {
         println!("{line}");
     }

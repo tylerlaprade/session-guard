@@ -2,12 +2,118 @@ use crate::Tool;
 use crate::harness::{Discovery, SessionMetadata};
 use crate::paths;
 use crate::sessions::{DEFAULT_RECOVERABLE_DAYS, SessionRecord};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
+
+type AntigravityWorkspaces = HashMap<String, Option<PathBuf>>;
+
+#[derive(PartialEq, Eq)]
+struct HistoryIdentity {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: SystemTime,
+}
+
+struct CachedHistory {
+    identity: HistoryIdentity,
+    workspaces: Arc<AntigravityWorkspaces>,
+}
+
+static ANTIGRAVITY_HISTORY: OnceLock<Mutex<Option<CachedHistory>>> = OnceLock::new();
+
+fn antigravity_history(path: &Path) -> Result<Arc<AntigravityWorkspaces>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Arc::new(HashMap::new()));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    let identity = HistoryIdentity {
+        path: path.to_path_buf(),
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        size: metadata.len(),
+        modified: metadata.modified()?,
+    };
+    let mut cache = ANTIGRAVITY_HISTORY
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Antigravity history cache lock poisoned"))?;
+    if let Some(cached) = cache.as_ref().filter(|cached| cached.identity == identity) {
+        return Ok(Arc::clone(&cached.workspaces));
+    }
+    let mut text = String::new();
+    file.take(identity.size).read_to_string(&mut text)?;
+    let mut workspaces = HashMap::new();
+    let mut timestamps = HashMap::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let value: Value = serde_json::from_str(line)
+            .context("Antigravity native history is incomplete or invalid")?;
+        let Some(id) = value
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let workspace = value
+            .get("workspace")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        let timestamp = value.get("timestamp").and_then(Value::as_i64);
+        let conflict = workspaces.get(id).is_some_and(|known| known != &workspace)
+            && timestamps.get(id).is_some_and(|known| known == &timestamp);
+        workspaces.insert(id.to_string(), if conflict { None } else { workspace });
+        timestamps.insert(id.to_string(), timestamp);
+    }
+    let workspaces = Arc::new(workspaces);
+    *cache = Some(CachedHistory {
+        identity,
+        workspaces: Arc::clone(&workspaces),
+    });
+    Ok(workspaces)
+}
+
+pub(crate) fn read_antigravity_metadata(path: &Path) -> Result<Option<SessionMetadata>> {
+    let Some(session_id) = path
+        .ancestors()
+        .nth(3)
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+    else {
+        return Ok(None);
+    };
+    let Some(root) = path.ancestors().nth(5) else {
+        return Ok(None);
+    };
+    let workspaces = antigravity_history(&root.join("history.jsonl"))?;
+    let Some(workspace) = workspaces.get(session_id) else {
+        return Ok(None);
+    };
+    let workspace = workspace.as_ref().with_context(|| {
+        format!(
+            "Antigravity native history has an unknown or conflicting workspace for {session_id}"
+        )
+    })?;
+    Ok(Some((
+        session_id.to_string(),
+        workspace.clone(),
+        file_modified_at(path)?,
+    )))
+}
 
 pub fn discover_recent_sessions() -> Result<Vec<SessionRecord>> {
     let mut sessions = Vec::new();
@@ -15,10 +121,10 @@ pub fn discover_recent_sessions() -> Result<Vec<SessionRecord>> {
         let root = discovery_root(tool)?;
         match &tool.spec().discovery {
             Discovery::Jsonl {
-                session_id_from_stem,
+                session_id_from_path,
                 accept,
                 ..
-            } => discover_jsonl(&root, tool, *session_id_from_stem, *accept, &mut sessions),
+            } => discover_jsonl(&root, tool, *session_id_from_path, *accept, &mut sessions),
             Discovery::SummaryDirs { file, read, .. } => {
                 discover_summary_dirs(&root, tool, file, *read, &mut sessions);
             }
@@ -54,7 +160,7 @@ pub(crate) fn holds_transcript(tool: Tool, transcript: &Path) -> bool {
 /// The transcript for one session, for harnesses that keep sessions in files.
 pub fn transcript_path(tool: Tool, session_id: &str) -> Result<Option<PathBuf>> {
     let Discovery::Jsonl {
-        session_id_from_stem,
+        session_id_from_path,
         ..
     } = &tool.spec().discovery
     else {
@@ -63,12 +169,9 @@ pub fn transcript_path(tool: Tool, session_id: &str) -> Result<Option<PathBuf>> 
 
     let mut files = Vec::new();
     collect_jsonl_files(&discovery_root(tool)?, &mut files);
-    Ok(files.into_iter().find(|path| {
-        path.file_stem()
-            .and_then(|stem| stem.to_str())
-            .and_then(session_id_from_stem)
-            .is_some_and(|id| id == session_id)
-    }))
+    Ok(files
+        .into_iter()
+        .find(|path| session_id_from_path(path).is_some_and(|id| id == session_id)))
 }
 
 /// `<root>/<cwd>/<session>/<file>`: one directory per session, holding a summary.
@@ -164,7 +267,7 @@ pub(crate) fn read_grok_summary(path: &Path) -> Result<Option<SessionMetadata>> 
 fn discover_jsonl(
     root: &Path,
     tool: Tool,
-    session_id_from_stem: fn(&str) -> Option<String>,
+    session_id_from_path: fn(&Path) -> Option<String>,
     accept: Option<fn(&Path, &str) -> bool>,
     sessions: &mut Vec<SessionRecord>,
 ) {
@@ -180,8 +283,7 @@ fn discover_jsonl(
         }
 
         if let Some(accept) = accept
-            && !filename_session_id(&path, session_id_from_stem)
-                .is_some_and(|session_id| accept(&path, &session_id))
+            && !session_id_from_path(&path).is_some_and(|session_id| accept(&path, &session_id))
         {
             continue;
         }
@@ -265,13 +367,20 @@ fn is_recent(path: &Path) -> Result<bool> {
 }
 
 pub fn read_metadata(path: &Path, tool: Tool) -> Result<Option<SessionMetadata>> {
+    if let Discovery::Jsonl {
+        metadata: Some(read),
+        ..
+    } = &tool.spec().discovery
+    {
+        return read(path);
+    }
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut session_id = match &tool.spec().discovery {
         Discovery::Jsonl {
-            session_id_from_stem,
+            session_id_from_path,
             ..
-        } => filename_session_id(path, *session_id_from_stem),
+        } => session_id_from_path(path),
         _ => None,
     };
     let mut cwd = None;
@@ -310,8 +419,60 @@ pub fn read_metadata(path: &Path, tool: Tool) -> Result<Option<SessionMetadata>>
     })
 }
 
-fn filename_session_id(path: &Path, from_stem: fn(&str) -> Option<String>) -> Option<String> {
-    from_stem(path.file_stem()?.to_str()?)
+pub(crate) fn read_muse_metadata(path: &Path) -> Result<Option<SessionMetadata>> {
+    let mut session_id = None;
+    let mut directory = None;
+    for line in BufReader::new(File::open(path)?).lines().take(200) {
+        let Ok(value) = serde_json::from_str::<Value>(&line?) else {
+            continue;
+        };
+        if value.pointer("/stream/kind").and_then(Value::as_str) != Some("session") {
+            continue;
+        }
+        if session_id.is_none() {
+            session_id = value
+                .pointer("/stream/id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+        }
+        if value.get("payload_type").and_then(Value::as_str) == Some("runtime.session.metadata") {
+            directory = value
+                .pointer("/payload/record/workspace_root")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+        }
+        if let (Some(session_id), Some(directory)) = (&session_id, &directory) {
+            return Ok(Some((
+                session_id.clone(),
+                directory.clone(),
+                file_modified_at(path)?,
+            )));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn muse_has_terminal_frontend(path: &Path, session_id: &str) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    for line in BufReader::new(file).lines().take(200) {
+        let Ok(line) = line else { return false };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if value.pointer("/stream/id").and_then(Value::as_str) == Some(session_id)
+            && value.get("payload_type").and_then(Value::as_str)
+                == Some("runtime.session.route_facts")
+            && value
+                .pointer("/payload/record/terminal_title_identity")
+                .and_then(Value::as_str)
+                .is_some_and(|identity| !identity.is_empty())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn json_string<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -333,6 +494,120 @@ mod tests {
     use super::*;
     use std::fs::OpenOptions;
     use std::io::Write;
+
+    #[test]
+    fn antigravity_history_uses_native_order_and_reloads_an_atomic_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                "{\"conversationId\":\"session\",\"workspace\":\"/work/first\",\"timestamp\":1}\n",
+                "{\"conversationId\":\"session\",\"workspace\":\"/work/second\",\"timestamp\":2}\n"
+            ),
+        )
+        .unwrap();
+        let first = antigravity_history(&path).unwrap();
+        assert_eq!(
+            first.get("session"),
+            Some(&Some(PathBuf::from("/work/second")))
+        );
+        assert!(Arc::ptr_eq(&first, &antigravity_history(&path).unwrap()));
+        let replacement = directory.path().join("next.jsonl");
+        fs::write(
+            &replacement,
+            "{\"conversationId\":\"session\",\"workspace\":\"/work/third\",\"timestamp\":3}\n",
+        )
+        .unwrap();
+        fs::rename(replacement, &path).unwrap();
+        assert_eq!(
+            antigravity_history(&path).unwrap().get("session"),
+            Some(&Some(PathBuf::from("/work/third")))
+        );
+    }
+
+    #[test]
+    fn antigravity_unknown_and_conflicting_workspaces_are_not_guessed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                "{\"conversationId\":\"same-item\",\"workspace\":\"/work/one\",\"timestamp\":1}\n",
+                "{\"conversationId\":\"same-item\",\"workspace\":\"/work/two\",\"timestamp\":1}\n",
+                "{\"conversationId\":\"unknown\",\"workspace\":\"/work/one\",\"timestamp\":1}\n",
+                "{\"conversationId\":\"unknown\",\"workspace\":\"relative\",\"timestamp\":2}\n"
+            ),
+        )
+        .unwrap();
+        let history = antigravity_history(&path).unwrap();
+        assert_eq!(history.get("same-item"), Some(&None));
+        assert_eq!(history.get("unknown"), Some(&None));
+    }
+
+    #[test]
+    #[ignore = "requires a local native transcript and independently checked expected metadata"]
+    fn native_metadata_matches_an_explicit_local_case() {
+        let tool = std::env::var("SESSION_GUARD_PROBE_TOOL").unwrap();
+        let path = std::env::var_os("SESSION_GUARD_PROBE_TRANSCRIPT").unwrap();
+        let expected_id = std::env::var("SESSION_GUARD_PROBE_ID").unwrap();
+        let expected_workspace = std::env::var_os("SESSION_GUARD_PROBE_WORKSPACE").unwrap();
+        let (id, workspace, _) = read_metadata(Path::new(&path), crate::tool(&tool))
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, expected_id);
+        assert_eq!(workspace, PathBuf::from(expected_workspace));
+        println!(
+            "Verified native {tool} metadata for {id} in {}",
+            workspace.display()
+        );
+    }
+
+    #[test]
+    fn muse_reads_canonical_stream_metadata_and_distinguishes_a_terminal() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let id = "11111111-2222-4333-8444-555555555555";
+        let metadata = serde_json::json!({"id":"event-id", "stream":{"kind":"session","id":id},
+            "payload_type":"runtime.session.metadata", "payload":{"record":{"workspace_root":"/work/project"}}});
+        fs::write(&path, format!("{metadata}\n")).unwrap();
+        let (session_id, cwd, _) = read_muse_metadata(&path).unwrap().unwrap();
+        assert_eq!(session_id, id);
+        assert_eq!(cwd, PathBuf::from("/work/project"));
+        assert!(!muse_has_terminal_frontend(&path, id));
+        let route = serde_json::json!({"stream":{"kind":"session","id":id},
+            "payload_type":"runtime.session.route_facts", "payload":{"record":{"terminal_title_identity":"terminal-identity"}}});
+        fs::write(&path, format!("{metadata}\n{route}\n")).unwrap();
+        assert!(muse_has_terminal_frontend(&path, id));
+        assert!(!muse_has_terminal_frontend(&path, "event-id"));
+    }
+
+    #[test]
+    fn an_exported_muse_terminal_uses_its_directory_and_stream_identity() {
+        let id = "01a25bc9-1d68-7a80-be5f-70ca799c1885";
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().join(id);
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("session.jsonl");
+        fs::write(
+            &path,
+            include_str!("../tests/fixtures/muse-native-terminal.jsonl"),
+        )
+        .unwrap();
+        let tool = crate::tool("muse");
+        let (found_id, workspace, _) = read_metadata(&path, tool).unwrap().unwrap();
+        assert_eq!(found_id, id);
+        assert!(workspace.ends_with("muse-terminal-fixture-h3ixg5__/workspace"));
+        let Discovery::Jsonl {
+            session_id_from_path,
+            ..
+        } = tool.spec().discovery
+        else {
+            panic!("Muse transcript discovery changed")
+        };
+        assert_eq!(session_id_from_path(&path).as_deref(), Some(id));
+        assert!(muse_has_terminal_frontend(&path, id));
+    }
 
     #[test]
     fn parses_codex_metadata_from_first_line() {

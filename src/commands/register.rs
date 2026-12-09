@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Deserialize)]
 struct HookInput {
     // Claude/Codex use snake_case; Grok uses camelCase on the same fields.
-    #[serde(default, alias = "sessionId")]
+    #[serde(default, alias = "sessionId", alias = "conversationId")]
     session_id: Option<String>,
     cwd: Option<PathBuf>,
     // Grok 1.0.13+ names the workspace `workspaceRoot` on every event.
@@ -31,6 +31,7 @@ const SESSION_ID_ENVS: &[&str] = &[
     "GROK_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
     "CODEX_THREAD_ID",
+    "MUSE_SESSION_ID",
 ];
 const DIRECTORY_ENVS: &[&str] = &["GROK_WORKSPACE_ROOT", "CLAUDE_PROJECT_DIR"];
 
@@ -118,6 +119,12 @@ fn run_with_input(
     // registrations get the Codex frontend filter below (a hook cannot say
     // which frontend owns the thread, an operator can).
     let explicit_session = session_id.is_some();
+    if !explicit_session
+        && let Some(accept) = tool.spec().accept_hook_process
+        && !pid.is_some_and(accept)
+    {
+        return Ok(());
+    }
     let session_id = session_id
         .or_else(|| {
             hook_input
@@ -173,6 +180,7 @@ fn run_with_input(
         _ => None,
     };
     if let Some(accept) = accept
+        && tool.spec().accept_hook_process.is_none()
         && server.is_none()
         && !explicit_session
         && !transcript_path
@@ -363,6 +371,14 @@ fn snake_case(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_native_hook_uses_its_conversation_id() {
+        let input: HookInput = parse_hook_payload(r#"{"conversationId":"conversation","cwd":"/work/project","hookEventName":"SessionStart","transcriptPath":"/logs/transcript.jsonl"}"#).unwrap();
+        assert_eq!(input.session_id.as_deref(), Some("conversation"));
+        assert_eq!(input.cwd, Some(PathBuf::from("/work/project")));
+        assert_eq!(input.hook_event_name.as_deref(), Some("SessionStart"));
+    }
 
     fn own_pid() -> i32 {
         i32::try_from(std::process::id()).unwrap()
@@ -621,6 +637,22 @@ mod tests {
             input.transcript_path.as_deref(),
             Some(Path::new("/tmp/t.jsonl"))
         );
+    }
+
+    #[test]
+    fn native_muse_terminal_hooks_do_not_provide_a_transcript_path() {
+        let hooks: Vec<HookInput> = include_str!("../../tests/fixtures/muse-native-hooks.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(hooks.len(), 2);
+        assert_eq!(hooks[0].hook_event_name.as_deref(), Some("SessionStart"));
+        assert_eq!(hooks[1].hook_event_name.as_deref(), Some("Stop"));
+        for hook in &hooks {
+            assert_eq!(hook.session_id, hooks[0].session_id);
+            assert!(hook.cwd.as_ref().unwrap().is_absolute());
+            assert!(hook.transcript_path.is_none());
+        }
     }
 
     #[test]

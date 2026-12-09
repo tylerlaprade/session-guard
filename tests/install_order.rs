@@ -1,0 +1,237 @@
+use serde_json::Value;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct Fixture {
+    directory: tempfile::TempDir,
+    bin: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let bin = directory.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        for name in ["muse", "agy", "rex"] {
+            let path = bin.join(name);
+            fs::write(&path, "#!/bin/sh\nprintf '{}\\n'\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let launchctl = bin.join("launchctl");
+        fs::write(
+            &launchctl,
+            r#"#!/usr/bin/env python3
+import os, pathlib, signal, subprocess, sys
+root = pathlib.Path(os.environ["HOME"])
+operation = sys.argv[1]
+if operation == "print":
+    sys.exit(0 if (root / "loaded").exists() else 1)
+elif operation == "unload":
+    if (root / ".config/muse/settings.json").exists():
+        print("new writers were published before the previous reader stopped", file=sys.stderr)
+        sys.exit(91)
+    (root / "unloaded").write_text("verified before writers")
+    (root / "loaded").unlink(missing_ok=True)
+elif operation == "load":
+    if not (root / "unloaded").exists():
+        sys.exit(92)
+    if (root / "old-heartbeat").exists():
+        os.mkfifo(root / "daemon")
+        child = subprocess.Popen([os.environ["TEST_BINARY"], "daemon"], executable="/bin/cat", cwd=root,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        (root / ".config/session-guard/daemon.pid").write_text(str(child.pid))
+        (root / ".config/session-guard/daemon-heartbeat").write_text((root / "old-heartbeat").read_text())
+    else:
+        child = subprocess.Popen([os.environ["TEST_BINARY"], "daemon"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (root / "loaded").write_text(str(child.pid))
+else:
+    sys.exit(2)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(launchctl, fs::Permissions::from_mode(0o755)).unwrap();
+        let state = directory.path().join(".config/session-guard");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("terminal"), "rex\n").unwrap();
+        Self { directory, bin }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_session-guard"));
+        command
+            .env("HOME", self.directory.path())
+            .env("CLAUDE_CONFIG_DIR", self.directory.path().join(".claude"))
+            .env("CODEX_HOME", self.directory.path().join(".codex"))
+            .env("GROK_HOME", self.directory.path().join(".grok"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("REX_SESSION")
+            .env_remove("REX_BLOCK")
+            .env_remove("REX_SERVER")
+            .env("TEST_BINARY", env!("CARGO_BIN_EXE_session-guard"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.bin.display()),
+            )
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn pid_file(&self) -> PathBuf {
+        self.directory
+            .path()
+            .join(".config/session-guard/daemon.pid")
+    }
+
+    fn wait_pid(&self, previous: Option<u32>) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(text) = fs::read_to_string(self.pid_file())
+                && let Ok(pid) = text.trim().parse::<u32>()
+                && Some(pid) != previous
+            {
+                return pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "daemon did not publish a new owner"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn old_reader(&self) -> Child {
+        fs::write(self.directory.path().join("loaded"), "old reader").unwrap();
+        let child = self
+            .command()
+            .arg("daemon")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(self.wait_pid(None), child.id());
+        let ready = self
+            .directory
+            .path()
+            .join(".config/session-guard/daemon-heartbeat");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "previous reader never became ready"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        child
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Ok(text) = fs::read_to_string(self.pid_file())
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+fn verifies_reader_handoff(arguments: &[&str]) {
+    let fixture = Fixture::new();
+    let mut previous = fixture.old_reader();
+    let previous_pid = previous.id();
+    let reaped = thread::spawn(move || previous.wait().unwrap());
+    let result = fixture.command().args(arguments).output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    reaped.join().unwrap();
+    assert_ne!(fixture.wait_pid(Some(previous_pid)), previous_pid);
+    let settings: Value = serde_json::from_str(
+        &fs::read_to_string(fixture.directory.path().join(".config/muse/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(settings["hooks"]["SessionStart"].is_array());
+    assert!(fixture.directory.path().join("unloaded").exists());
+}
+
+#[test]
+fn installation_replaces_the_reader_before_publishing_new_writers() {
+    verifies_reader_handoff(&["install", "--terminal", "rex"]);
+}
+
+#[test]
+fn standalone_hook_updates_also_replace_the_running_reader_first() {
+    verifies_reader_handoff(&["install-hooks"]);
+}
+
+#[test]
+fn loaded_job_without_a_reader_is_replaced_before_hook_updates() {
+    let fixture = Fixture::new();
+    fs::write(fixture.directory.path().join("loaded"), "awaiting spawn").unwrap();
+    let result = fixture.command().arg("install-hooks").output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(fixture.directory.path().join("unloaded").exists());
+    assert!(fixture.wait_pid(None) > 0);
+}
+
+#[test]
+fn hook_updates_leave_an_unloaded_watcher_stopped() {
+    let fixture = Fixture::new();
+    let result = fixture.command().arg("install-hooks").output().unwrap();
+    assert!(result.status.success());
+    assert!(!fixture.directory.path().join("loaded").exists());
+    assert!(!fixture.pid_file().exists());
+    assert!(
+        fixture
+            .directory
+            .path()
+            .join(".config/muse/settings.json")
+            .exists()
+    );
+}
+
+#[test]
+fn a_same_path_process_with_the_old_heartbeat_cannot_publish_new_hooks() {
+    let fixture = Fixture::new();
+    let mut previous = fixture.old_reader();
+    fs::copy(
+        fixture
+            .directory
+            .path()
+            .join(".config/session-guard/daemon-heartbeat"),
+        fixture.directory.path().join("old-heartbeat"),
+    )
+    .unwrap();
+    let reaped = thread::spawn(move || previous.wait().unwrap());
+    let result = fixture.command().arg("install-hooks").output().unwrap();
+    reaped.join().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("new daemon did not start"));
+    assert!(
+        !fixture
+            .directory
+            .path()
+            .join(".config/muse/settings.json")
+            .exists()
+    );
+}

@@ -2,7 +2,7 @@
 name = "session-guard"
 version = "0.1.0"
 edition = "2024"
-description = "Track active Claude Code, Codex CLI, and Grok sessions and restore them after a macOS crash or reboot."
+description = "Track active agent and editor sessions and restore them after a macOS crash or reboot."
 license = "GPL-3.0-only"
 repository = "https://github.com/tylerlaprade/session-guard"
 readme = "README.md"

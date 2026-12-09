@@ -360,19 +360,6 @@ pub fn process_directory(pid: i32) -> Option<std::path::PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
 }
 
-pub fn process_command(pid: i32) -> Result<String> {
-    let output = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
-        .output()
-        .with_context(|| format!("failed to inspect pid {pid}"))?;
-
-    if !output.status.success() {
-        anyhow::bail!("ps could not inspect pid {pid}");
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
 pub fn process_start_identity(pid: i32) -> Result<String> {
     if pid <= 0 {
         anyhow::bail!("invalid process id {pid}");

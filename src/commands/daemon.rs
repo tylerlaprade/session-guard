@@ -169,6 +169,7 @@ pub fn run() -> Result<()> {
     }
 
     write_pid_file()?;
+    publish_reader_identity()?;
     log_line("daemon started")?;
     let mut lockout_watcher = start_lockout_watcher();
     let mut exit_watcher = start_exit_watcher();
@@ -1163,7 +1164,7 @@ fn terminal_of(session: &SessionRecord, configured: Option<TerminalKind>) -> Opt
         .or(configured)
 }
 
-fn terminal_executable(
+pub(crate) fn terminal_executable(
     session: &SessionRecord,
     configured: Option<TerminalKind>,
 ) -> Option<&'static str> {
@@ -2328,12 +2329,13 @@ fn crashed_in_living_tab(
 // A missing end means a crash only for a tool whose every clean exit ends its
 // record. A TUI on a shared thread server quits without a SessionEnd, and an
 // editor has no hooks at all.
-fn ends_its_record_on_every_exit(session: &SessionRecord) -> bool {
+pub(crate) fn ends_its_record_on_every_exit(session: &SessionRecord) -> bool {
     session.server_pid.is_none()
         && match session.tool.spec().integration {
-            Integration::JsonSettings { .. }
-            | Integration::ScriptDir { .. }
-            | Integration::PluginFile { .. } => true,
+            Integration::JsonSettings { events, .. } | Integration::ScriptDir { events, .. } => {
+                events.iter().any(|event| event.event == "SessionEnd")
+            }
+            Integration::PluginFile { .. } => true,
             Integration::ProcessScan => false,
         }
 }
@@ -2420,6 +2422,35 @@ fn crashed_out_of_its_tab(
 struct DaemonHeartbeat {
     timestamp: chrono::DateTime<chrono::Utc>,
     boot_id: Option<String>,
+    #[serde(default)]
+    reader: Option<ReaderIdentity>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReaderIdentity {
+    pid: i32,
+    started_at: String,
+    harnesses: Vec<String>,
+}
+
+impl ReaderIdentity {
+    fn current() -> Result<Self> {
+        let pid = i32::try_from(std::process::id())?;
+        Ok(Self {
+            pid,
+            started_at: process::process_start_identity(pid)?,
+            harnesses: Tool::all().map(|tool| tool.spec().id.to_string()).collect(),
+        })
+    }
+
+    fn is_ready(&self, pid: Option<i32>, previous: &[(i32, String)]) -> bool {
+        let harnesses: Vec<_> = Tool::all().map(|tool| tool.spec().id.to_string()).collect();
+        pid == Some(self.pid)
+            && !previous.contains(&(self.pid, self.started_at.clone()))
+            && self.harnesses == harnesses
+            && process::process_identity_status(self.pid, &self.started_at)
+                == process::ProcessIdentityStatus::Alive
+    }
 }
 
 impl DaemonHeartbeat {
@@ -2437,6 +2468,7 @@ fn read_daemon_heartbeat() -> Option<DaemonHeartbeat> {
             .map(|timestamp| DaemonHeartbeat {
                 timestamp: timestamp.with_timezone(&chrono::Utc),
                 boot_id: None,
+                reader: None,
             })
     })
 }
@@ -2447,9 +2479,28 @@ fn write_daemon_heartbeat() -> Result<()> {
         serde_json::to_vec(&DaemonHeartbeat {
             timestamp: chrono::Utc::now(),
             boot_id: process::boot_identifier(),
+            reader: Some(ReaderIdentity::current()?),
         })?,
     )
     .context("failed to write daemon heartbeat")
+}
+
+fn publish_reader_identity() -> Result<()> {
+    let mut heartbeat = read_daemon_heartbeat().unwrap_or_else(|| DaemonHeartbeat {
+        timestamp: chrono::Utc::now(),
+        boot_id: process::boot_identifier(),
+        reader: None,
+    });
+    heartbeat.reader = Some(ReaderIdentity::current()?);
+    fs::write(paths::daemon_heartbeat()?, serde_json::to_vec(&heartbeat)?)
+        .context("failed to publish daemon reader identity")
+}
+
+pub(crate) fn reader_is_ready(previous: &[(i32, String)]) -> Result<bool> {
+    let Some(reader) = read_daemon_heartbeat().and_then(|heartbeat| heartbeat.reader) else {
+        return Ok(false);
+    };
+    Ok(reader.is_ready(running_daemon_pid()?, previous))
 }
 
 pub fn monitor_once() -> Result<MonitorSummary> {
@@ -2509,8 +2560,15 @@ pub fn running_daemon_pid() -> Result<Option<i32>> {
         return Ok(None);
     }
 
-    let command = process::process_command(pid).unwrap_or_default();
-    if command.contains("session-guard") {
+    let arguments = process::process_arguments(pid).unwrap_or_default();
+    let executable = arguments
+        .first()
+        .and_then(|value| Path::new(value).file_name());
+    let current = std::env::current_exe()?;
+    if arguments.get(1).map(String::as_str) == Some("daemon")
+        && (executable == current.file_name()
+            || executable.is_some_and(|name| name == "session-guard"))
+    {
         Ok(Some(pid))
     } else {
         Ok(None)
@@ -2802,6 +2860,19 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[test]
+    fn native_start_stop_hooks_do_not_claim_clean_exit_coverage() {
+        for id in ["muse", "antigravity"] {
+            let session = sample(crate::tool(id), "session");
+            assert!(!ends_its_record_on_every_exit(&session));
+            assert_eq!(crate::continuation::restore_prompt(&session), None);
+        }
+        assert!(ends_its_record_on_every_exit(&sample(
+            crate::tool("claude"),
+            "session"
+        )));
     }
 
     #[test]
@@ -3507,6 +3578,7 @@ mod tests {
         let heartbeat = DaemonHeartbeat {
             timestamp: Utc::now(),
             boot_id: Some("previous-boot".to_string()),
+            reader: None,
         };
         assert!(heartbeat.boot_changed(Some("new-boot")));
         assert!(!heartbeat.boot_changed(Some("previous-boot")));
@@ -3514,8 +3586,27 @@ mod tests {
         let legacy = DaemonHeartbeat {
             timestamp: Utc::now(),
             boot_id: None,
+            reader: None,
         };
         assert!(!legacy.boot_changed(Some("new-boot")));
+    }
+
+    #[test]
+    fn reader_readiness_rejects_the_previous_process_and_unsupported_or_stale_identity() {
+        let mut reader = ReaderIdentity::current().unwrap();
+        assert!(reader.is_ready(Some(reader.pid), &[]));
+        assert!(!reader.is_ready(Some(reader.pid), &[(reader.pid, reader.started_at.clone())]));
+        assert!(!reader.is_ready(None, &[]));
+        reader.harnesses.pop();
+        assert!(!reader.is_ready(Some(reader.pid), &[]));
+        reader.harnesses = Tool::all().map(|tool| tool.spec().id.to_string()).collect();
+        reader.started_at = "Wed Jan 1 00:00:00 2020".to_string();
+        assert!(!reader.is_ready(Some(reader.pid), &[]));
+        let old: DaemonHeartbeat = serde_json::from_value(serde_json::json!({
+            "timestamp": Utc::now(), "boot_id": "current-boot"
+        }))
+        .unwrap();
+        assert!(old.reader.is_none());
     }
 
     fn own_executable() -> String {
