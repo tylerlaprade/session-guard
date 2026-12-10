@@ -1811,13 +1811,29 @@ fn reopen_killed_tool(pid: i32, started: Option<&str>, exit: process::ProcessExi
     let retyped = retype_in_tab(adapter_for(kind).as_ref(), &session, &tty, &command, || {
         wait_for_restore_owner(&path, &session.session_id, named_tab(&session)).is_ok()
     });
+    if matches!(
+        &retyped,
+        Retype::Unavailable | Retype::OwnerPending | Retype::TabClosed
+    ) {
+        sessions::with_sessions_mut(&path, |records| {
+            for record in records {
+                keep_unconfirmed_restore(record, &session);
+            }
+            Ok(())
+        })?;
+    }
     log_line(&format!(
         "{} {} killed by signal {signal}: {}",
         session.tool,
         session.session_id,
         match retyped {
             Retype::Reopened => "typed back into its tab".to_string(),
-            Retype::Released => "its tab could not take it back".to_string(),
+            Retype::Unavailable =>
+                "its tab refused the restore; kept for manual recovery".to_string(),
+            Retype::OwnerPending =>
+                "the restore was sent but its owner is unconfirmed; kept for manual recovery"
+                    .to_string(),
+            Retype::TabClosed => "its named tab is gone; kept for manual recovery".to_string(),
             Retype::Retry(error) => format!("typing it back failed: {error}"),
         }
     ))
@@ -2199,10 +2215,6 @@ fn unattempted_crashes(
     Ok(pending)
 }
 
-// A tool that died without a SessionEnd while its shell lives on was killed or
-// crashed: closing a tab takes its shell down with it. A shell idle at its
-// prompt gets the restore typed into its own tab; one the user has already put
-// to other work is left to them, released like a closed tab.
 fn reopen_in_living_tabs(processes: &ProcessSnapshot) -> Result<Vec<SessionRecord>> {
     let path = paths::sessions_file()?;
     let now = chrono::Utc::now();
@@ -2241,7 +2253,7 @@ fn reopen_in_living_tabs(processes: &ProcessSnapshot) -> Result<Vec<SessionRecor
                     .shell_pid
                     .is_some_and(|shell| processes.tty_has_foreground_job(shell))
             {
-                released.push(session.session_id);
+                released.push(session);
             }
             continue;
         };
@@ -2259,7 +2271,9 @@ fn reopen_in_living_tabs(processes: &ProcessSnapshot) -> Result<Vec<SessionRecor
             wait_for_restore_owner(&path, &session.session_id, named_tab(&session)).is_ok()
         }) {
             Retype::Reopened => reopened.push(session),
-            Retype::Released => released.push(session.session_id),
+            Retype::Unavailable | Retype::OwnerPending | Retype::TabClosed => {
+                released.push(session);
+            }
             Retype::Retry(error) => log_line(&format!(
                 "could not type the restore into the tab it crashed in, trying again: {} {}: {error}",
                 session.tool, session.session_id
@@ -2270,10 +2284,12 @@ fn reopen_in_living_tabs(processes: &ProcessSnapshot) -> Result<Vec<SessionRecor
         let current = ProcessSnapshot::capture()?;
         sessions::with_sessions_mut(&path, |sessions| {
             for session in sessions.iter_mut() {
-                if released.contains(&session.session_id)
+                if let Some(previous) = released
+                    .iter()
+                    .find(|previous| previous.session_id == session.session_id)
                     && crashed_in_living_tab(session, &current, now)
                 {
-                    session.restore_pending = false;
+                    keep_unconfirmed_restore(session, previous);
                 }
             }
             Ok(())
@@ -2285,11 +2301,29 @@ fn reopen_in_living_tabs(processes: &ProcessSnapshot) -> Result<Vec<SessionRecor
 #[derive(Debug, PartialEq, Eq)]
 enum Retype {
     Reopened,
-    /// The tab is busy or gone, or its terminal cannot type into it.
-    Released,
+    Unavailable,
+    OwnerPending,
+    TabClosed,
     /// The terminal failed to answer, as a command that timed out does, so the
     /// session stays pending for the next pass.
     Retry(String),
+}
+
+fn keep_unconfirmed_restore(record: &mut SessionRecord, previous: &SessionRecord) -> bool {
+    if previous.pid.is_none()
+        || previous.pid_started_at.is_none()
+        || record.session_id != previous.session_id
+        || record.tool != previous.tool
+        || record.pid != previous.pid
+        || record.pid_started_at != previous.pid_started_at
+        || !(record.state == SessionState::Recoverable
+            || (record.state == SessionState::Ending && record.crashed_by.is_some()))
+    {
+        return false;
+    }
+    record.mark_recoverable();
+    record.restore_pending = false;
+    true
 }
 
 fn retype_in_tab(
@@ -2299,15 +2333,25 @@ fn retype_in_tab(
     command: &str,
     came_up: impl FnOnce() -> bool,
 ) -> Retype {
-    let typed = (|| {
-        Ok::<bool, anyhow::Error>(
-            run_in_session_tab(adapter, session, command)? == NamedTab::Ran
-                || adapter.run_in_tab(tty, command)?,
-        )
+    let typed = (|| match run_in_session_tab(adapter, session, command)? {
+        NamedTab::Ran => Ok::<NamedTab, anyhow::Error>(NamedTab::Ran),
+        NamedTab::Closed => Ok(NamedTab::Closed),
+        NamedTab::Unavailable => Ok(if adapter.run_in_tab(tty, command)? {
+            NamedTab::Ran
+        } else {
+            NamedTab::Unavailable
+        }),
     })();
     match typed {
-        Ok(true) if came_up() => Retype::Reopened,
-        Ok(_) => Retype::Released,
+        Ok(NamedTab::Ran) => {
+            if came_up() {
+                Retype::Reopened
+            } else {
+                Retype::OwnerPending
+            }
+        }
+        Ok(NamedTab::Closed) => Retype::TabClosed,
+        Ok(NamedTab::Unavailable) => Retype::Unavailable,
         Err(error) => Retype::Retry(format!("{error:#}")),
     }
 }
@@ -3291,7 +3335,7 @@ mod tests {
     }
 
     #[test]
-    fn a_retype_is_released_unless_its_tab_ran_it_and_the_session_came_up() {
+    fn a_retype_distinguishes_a_refusal_closed_tab_and_pending_owner() {
         let mut session = sample(crate::tool("claude"), "abc");
         session.terminal_tab = Some(rex_tab());
         let ran = TabsStandIn {
@@ -3304,18 +3348,70 @@ mod tests {
         );
         assert_eq!(
             retype_in_tab(&ran, &session, "ttys001", "resume", || false),
-            Retype::Released
+            Retype::OwnerPending
         );
-        for named_tab in [NamedTab::Unavailable, NamedTab::Closed] {
+        for (named_tab, expected) in [
+            (NamedTab::Unavailable, Retype::Unavailable),
+            (NamedTab::Closed, Retype::TabClosed),
+        ] {
             let terminal = TabsStandIn {
                 named_tab,
                 ..TabsStandIn::default()
             };
             assert_eq!(
                 retype_in_tab(&terminal, &session, "ttys001", "resume", || true),
-                Retype::Released
+                expected
             );
         }
+    }
+
+    #[test]
+    fn an_unconfirmed_witnessed_restore_keeps_a_manual_recovery_record() {
+        let mut previous = sample(crate::tool("codex"), "probe");
+        previous.pid = Some(4001);
+        previous.pid_started_at = Some("Thu Dec 10 09:00:00 2026".to_string());
+        previous.mark_recoverable();
+        previous.crashed_by = Some(libc::SIGKILL);
+        for unloading_first in [false, true] {
+            let mut record = previous.clone();
+            if unloading_first {
+                record.mark_ending();
+                assert_eq!(record.state, SessionState::Ending);
+            }
+            assert!(keep_unconfirmed_restore(&mut record, &previous));
+            assert_eq!(record.state, SessionState::Recoverable);
+            assert!(!record.restore_pending);
+            assert_eq!(record.crashed_by, Some(libc::SIGKILL));
+            assert_eq!(record.dead_at, previous.dead_at);
+            record.mark_ending();
+            assert_eq!(record.state, SessionState::Recoverable);
+            assert!(!ending_settled(
+                &record,
+                chrono::Utc::now() + chrono::Duration::days(1)
+            ));
+        }
+    }
+
+    #[test]
+    fn an_old_refusal_cannot_change_a_newer_live_owner_or_clean_end() {
+        let mut previous = sample(crate::tool("codex"), "probe");
+        previous.pid = Some(4001);
+        previous.pid_started_at = Some("Thu Dec 10 09:00:00 2026".to_string());
+        previous.mark_recoverable();
+        previous.crashed_by = Some(libc::SIGKILL);
+        let mut new_owner = previous.clone();
+        new_owner.pid = Some(4002);
+        new_owner.pid_started_at = Some("Thu Dec 10 09:01:00 2026".to_string());
+        new_owner.mark_active();
+        let untouched = new_owner.clone();
+        assert!(!keep_unconfirmed_restore(&mut new_owner, &previous));
+        assert_eq!(new_owner, untouched);
+        let mut clean_end = previous.clone();
+        clean_end.mark_active();
+        clean_end.mark_ending();
+        let untouched = clean_end.clone();
+        assert!(!keep_unconfirmed_restore(&mut clean_end, &previous));
+        assert_eq!(clean_end, untouched);
     }
 
     fn rex_tab() -> crate::adapters::TerminalTab {
