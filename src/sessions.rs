@@ -131,6 +131,8 @@ pub struct SessionRecord {
     pub tab_ended_by_reboot: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crashed_by: Option<i32>,
+    #[serde(default)]
+    pub restore_prompt_taken: bool,
     #[serde(flatten)]
     pub unknown_fields: UnknownFields,
 }
@@ -187,6 +189,7 @@ impl SessionRecord {
             launched_in: None,
             tab_ended_by_reboot: false,
             crashed_by: None,
+            restore_prompt_taken: false,
             unknown_fields: UnknownFields::new(),
         }
     }
@@ -233,6 +236,7 @@ impl SessionRecord {
             launched_in: None,
             tab_ended_by_reboot: false,
             crashed_by: None,
+            restore_prompt_taken: false,
             unknown_fields: UnknownFields::new(),
         }
     }
@@ -260,6 +264,9 @@ impl SessionRecord {
     pub fn mark_recoverable(&mut self) {
         if self.state != SessionState::Recoverable {
             self.restore_pending = true;
+            if self.crashed_by.is_none() {
+                self.restore_prompt_taken = false;
+            }
         }
         let dead_at = self.ending_at.unwrap_or_else(Utc::now);
         self.state = SessionState::Recoverable;
@@ -276,6 +283,7 @@ impl SessionRecord {
         self.recoverable_until = None;
         self.ending_at = None;
         self.crashed_by = None;
+        self.restore_prompt_taken = false;
         self.last_seen_at = Utc::now();
         if self.source.as_deref() == Some("restored") {
             self.source = None;

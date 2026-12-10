@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
 
 const CONTROL_SOCKET: [&str; 2] = ["app-server-control", "app-server-control.sock"];
@@ -136,11 +136,12 @@ pub(crate) fn client(thread: &ServedThread) -> Result<Option<i32>> {
 }
 
 fn client_details(thread: &ServedThread) -> Result<Option<(i32, Value)>> {
-    let Some(mut connection) =
-        Connection::open(thread.tool).filter(|connection| connection.server == thread.server)
-    else {
-        return Ok(None);
-    };
+    let mut connection =
+        Connection::open(thread.tool).context("Codex control endpoint is unavailable")?;
+    if connection.server != thread.server {
+        bail!("Codex control endpoint changed before client lookup");
+    }
+
     if let Err(error) = connection.request(
         "initialize",
         &json!({
@@ -151,31 +152,62 @@ fn client_details(thread: &ServedThread) -> Result<Option<(i32, Value)>> {
         bail!("Codex app-server rejected initialize: {error}");
     }
     connection.notify("initialized")?;
-    let Ok(read) = connection.request(
+    let read = connection.request(
         "thread/read",
         &json!({"threadId": thread.session_id, "includeTurns": false}),
-    )?
-    else {
-        return Ok(None);
-    };
-    if !accepts_direct_input(&read)? {
-        return Ok(None);
-    }
-    let Ok(statuses) = connection.request(
-        "mcpServerStatus/list",
-        &json!({"threadId": thread.session_id, "serverName": TASK_TOOLS_SERVER, "detail": "toolsAndAuthOnly"}),
-    )?
-    else {
-        return Ok(None);
-    };
-    let Some(port) = task_tools_port(&statuses) else {
-        return Ok(None);
-    };
-    Ok(
-        process::loopback_listener(port, &process::pids_named(thread.tool.spec().binary))
-            .filter(|&pid| is_terminal(pid))
-            .map(|pid| (pid, read)),
+    )?;
+    client_evidence(
+        thread.session_id,
+        read,
+        || {
+            connection.request(
+            "mcpServerStatus/list",
+            &json!({"threadId": thread.session_id, "serverName": TASK_TOOLS_SERVER, "detail": "toolsAndAuthOnly"}),
+        )
+        },
+        |port| {
+            let pid =
+                process::loopback_listener(port, &process::pids_named(thread.tool.spec().binary))
+                    .context("Codex frontend listener is missing or ambiguous")?;
+            if !is_terminal(pid) {
+                bail!("Codex frontend listener is not a current terminal client");
+            }
+            Ok(pid)
+        },
     )
+}
+
+pub(crate) fn client_evidence(
+    session_id: &str,
+    read: Result<Value, Value>,
+    statuses: impl FnOnce() -> Result<Result<Value, Value>>,
+    listener: impl FnOnce(u16) -> Result<i32>,
+) -> Result<Option<(i32, Value)>> {
+    let read = read.map_err(|error| anyhow::anyhow!("Codex thread/read rejected: {error}"))?;
+    if read.pointer("/thread/id").and_then(Value::as_str) != Some(session_id) {
+        bail!("Codex thread/read returned no exact requested identity");
+    }
+    if !accepts_direct_input(&read)? {
+        if read
+            .pointer("/thread/canAcceptDirectInput")
+            .and_then(Value::as_bool)
+            == Some(false)
+            || ["parentThreadId", "attachedToThreadId"]
+                .iter()
+                .any(|field| {
+                    read.get("thread")
+                        .and_then(|thread| thread.get(field))
+                        .is_some_and(|value| !value.is_null())
+                })
+        {
+            return Ok(None);
+        }
+        bail!("Codex has no current direct-input observation for this frontend");
+    }
+    let statuses = statuses()?
+        .map_err(|error| anyhow::anyhow!("Codex mcpServerStatus/list rejected: {error}"))?;
+    let port = task_tools_port(&statuses)?;
+    Ok(Some((listener(port)?, read)))
 }
 
 fn resumed_id(arguments: &[String]) -> Option<&str> {
@@ -298,36 +330,50 @@ fn accepts_direct_input(read: &Value) -> Result<bool> {
     }
 }
 
-fn task_tools_port(statuses: &Value) -> Option<u16> {
-    statuses
-        .get("data")?
-        .as_array()?
+fn task_tools_port(statuses: &Value) -> Result<u16> {
+    let servers = statuses
+        .get("data")
+        .and_then(Value::as_array)
+        .context("Codex returned no readable MCP server inventory")?;
+    let mut matching = servers
         .iter()
-        .find(|status| status.get("name").and_then(Value::as_str) == Some(TASK_TOOLS_SERVER))?
-        .get("httpOrigin")?
-        .as_str()?
-        .strip_prefix("http://127.0.0.1:")?
-        .parse()
-        .ok()
+        .filter(|server| server.get("name").and_then(Value::as_str) == Some(TASK_TOOLS_SERVER));
+    let server = matching
+        .next()
+        .context("Codex returned no TUI server observation")?;
+    if matching.next().is_some() {
+        bail!("Codex returned ambiguous TUI server observations");
+    }
+    server
+        .get("httpOrigin")
+        .and_then(Value::as_str)
+        .and_then(|origin| origin.strip_prefix("http://127.0.0.1:"))
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .context("Codex returned no exact local TUI server origin")
 }
 
 struct Connection {
     socket: WebSocket<UnixStream>,
     server: i32,
     next_id: u64,
+    deadline: Instant,
 }
 
 impl Connection {
     fn open(tool: Tool) -> Option<Self> {
+        let deadline = Instant::now() + REPLY_TIMEOUT;
         let stream = control_stream(tool)?;
-        stream.set_read_timeout(Some(REPLY_TIMEOUT)).ok()?;
-        stream.set_write_timeout(Some(REPLY_TIMEOUT)).ok()?;
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        stream.set_read_timeout(Some(remaining)).ok()?;
+        stream.set_write_timeout(Some(remaining)).ok()?;
         let server = process::socket_peer_pid(&stream)?;
         let (socket, _) = tungstenite::client("ws://localhost/", stream).ok()?;
         Some(Self {
             socket,
             server,
             next_id: 1,
+            deadline,
         })
     }
 
@@ -340,6 +386,7 @@ impl Connection {
         self.next_id += 1;
         self.send(&json!({"id": id, "method": method, "params": params}))?;
         loop {
+            self.apply_deadline()?;
             let message = self
                 .socket
                 .read()
@@ -366,9 +413,21 @@ impl Connection {
     }
 
     fn send(&mut self, message: &Value) -> Result<()> {
+        self.apply_deadline()?;
         self.socket
             .send(Message::text(message.to_string()))
             .context("failed to write to the Codex app-server")
+    }
+
+    fn apply_deadline(&self) -> Result<()> {
+        let remaining = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .context("Codex app-server RPC deadline expired")?;
+        self.socket.get_ref().set_read_timeout(Some(remaining))?;
+        self.socket.get_ref().set_write_timeout(Some(remaining))?;
+        Ok(())
     }
 }
 
@@ -381,7 +440,10 @@ impl Drop for Connection {
 
 #[cfg(test)]
 mod tests {
-    use super::{Frontend, accepts_direct_input, frontend, task_tools_port};
+    use super::{
+        Connection, Frontend, Instant, UnixStream, WebSocket, accepts_direct_input, frontend,
+        task_tools_port,
+    };
     use serde_json::json;
 
     #[test]
@@ -499,7 +561,7 @@ mod tests {
         let statuses = json!({"data": [
             {"name": "codex_tui", "httpOrigin": "http://127.0.0.1:61224"}
         ]});
-        assert_eq!(task_tools_port(&statuses), Some(61224));
+        assert_eq!(task_tools_port(&statuses).unwrap(), 61224);
     }
 
     #[test]
@@ -510,8 +572,34 @@ mod tests {
             json!({"data": [{"name": "other", "httpOrigin": "http://127.0.0.1:61224"}]}),
             json!({"data": []}),
         ] {
-            assert_eq!(task_tools_port(&statuses), None, "{statuses}");
+            assert!(task_tools_port(&statuses).is_err(), "{statuses}");
         }
+    }
+
+    #[test]
+    fn an_rpc_deadline_does_not_restart_for_another_request() {
+        let (client, server) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let mut connection = Connection {
+            socket: WebSocket::from_raw_socket(client, tungstenite::protocol::Role::Client, None),
+            server: i32::try_from(std::process::id()).unwrap(),
+            next_id: 1,
+            deadline: Instant::now(),
+        };
+        assert!(
+            connection
+                .request("thread/read", &json!({}))
+                .unwrap_err()
+                .to_string()
+                .contains("deadline")
+        );
+        let mut byte = [0];
+        assert_eq!(
+            std::io::Read::read(&mut &server, &mut byte)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }
 #[cfg(test)]

@@ -146,6 +146,7 @@ pub struct MonitorSummary {
 pub struct SettleSummary {
     pub retired: usize,
     pub marked_recoverable: usize,
+    pub unresolved: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,7 +325,10 @@ pub fn run() -> Result<()> {
                     ))?;
                 }
                 attach_backgrounded(&processes)?;
-                let summary = settle_endings(&processes)?;
+                let summary = settle_endings()?;
+                for error in &summary.unresolved {
+                    log_line(error)?;
+                }
                 if summary.retired > 0 || summary.marked_recoverable > 0 {
                     log_line(&format!(
                         "settled {} ended sessions: {} retired, {} recoverable",
@@ -571,7 +575,10 @@ fn can_adopt_scanned(
     !sessions.iter().any(|known| {
         if known.session_id == candidate.session_id {
             known.tool != candidate.tool
-                || known.state == SessionState::Ending
+                || (known.state == SessionState::Ending
+                    && (known.crashed_by.is_none()
+                        || (known.pid == candidate.pid
+                            && known.pid_started_at == candidate.pid_started_at)))
                 || (session_is_alive(known, processes)
                     && (known.pid != candidate.pid
                         || known.pid_started_at != candidate.pid_started_at))
@@ -1346,7 +1353,7 @@ fn start_in_background(
             .find(|record| record.session_id == session.session_id)
         {
             if started.is_ok() {
-                crate::continuation::take_restore_prompt(record);
+                crate::continuation::consume_restore_prompt(record);
             } else {
                 record.attach_after_lockout = false;
             }
@@ -2178,20 +2185,103 @@ pub(crate) fn needs_terminal_restore(session: &SessionRecord, processes: &Proces
         && !session_shell_is_alive(session, processes)
 }
 
-pub fn settle_endings(processes: &ProcessSnapshot) -> Result<SettleSummary> {
-    let path = paths::sessions_file()?;
-    let now = chrono::Utc::now();
-    let _ = sessions::repair_if_corrupt(&path)?;
-    if !sessions::read_sessions(&path)?
-        .iter()
-        .any(|session| ending_settled(session, now))
+pub fn settle_endings() -> Result<SettleSummary> {
+    settle_endings_at(
+        &paths::sessions_file()?,
+        &paths::last_sessions_file()?,
+        mounted_served_end,
+    )
+}
+
+fn mounted_served_end(record: &SessionRecord) -> Result<bool> {
+    let Some(server) = record.tool.spec().thread_server.as_ref() else {
+        return Ok(false);
+    };
+    let Some(pid) = record.pid else {
+        return Ok(false);
+    };
+    if !process::pid_is_alive(pid) {
+        return Ok(false);
+    }
+    let Some(started) = record.pid_started_at.as_deref() else {
+        anyhow::bail!("the saved ending owner has no exact process identity");
+    };
+    if !ending_identity_is_current(process::process_identity_status(pid, started))? {
+        return Ok(false);
+    }
+    let server_pid =
+        (server.serving)(record.tool).context("the native serving endpoint is unavailable")?;
+    let server_started = process::process_start_identity(server_pid)?;
+    let client = (server.client)(&crate::harness::ServedThread {
+        tool: record.tool,
+        server: server_pid,
+        session_id: &record.session_id,
+    })?;
+    if (server.serving)(record.tool) != Some(server_pid)
+        || process::process_start_identity(server_pid).ok().as_ref() != Some(&server_started)
     {
+        anyhow::bail!("the native serving endpoint changed during ending reconciliation");
+    }
+    ending_client_matches(record, client)
+}
+
+fn ending_identity_is_current(observation: process::ProcessIdentityStatus) -> Result<bool> {
+    match observation {
+        process::ProcessIdentityStatus::Alive => Ok(true),
+        process::ProcessIdentityStatus::Gone => Ok(false),
+        process::ProcessIdentityStatus::Unknown => {
+            anyhow::bail!("the saved ending owner's process identity is unavailable")
+        }
+    }
+}
+
+fn ending_client_matches(record: &SessionRecord, client: Option<i32>) -> Result<bool> {
+    let Some(client) = client else {
+        return Ok(false);
+    };
+    if record.pid != Some(client) {
+        anyhow::bail!("the native current client differs from the saved ending owner");
+    }
+    if process::process_start_identity(client).ok() != record.pid_started_at {
+        anyhow::bail!("the native client changed during ending reconciliation");
+    }
+    Ok(true)
+}
+
+fn settle_endings_at(
+    path: &Path,
+    last_sessions_path: &Path,
+    observe: impl Fn(&SessionRecord) -> Result<bool>,
+) -> Result<SettleSummary> {
+    let now = chrono::Utc::now();
+    let _ = sessions::repair_if_corrupt(path)?;
+    let candidates: Vec<_> = sessions::read_sessions(path)?
+        .into_iter()
+        .filter(|record| ending_settled(record, now))
+        .collect();
+    if candidates.is_empty() {
         return Ok(SettleSummary::default());
     }
     let terminal = configured_terminal().ok();
-    let last_sessions_path = paths::last_sessions_file()?;
-
-    sessions::with_sessions_mut(&path, |sessions| {
+    let observed: Vec<_> = candidates
+        .into_iter()
+        .map(|record| {
+            let mounted = observe(&record);
+            (record, mounted)
+        })
+        .collect();
+    let processes = match ProcessSnapshot::capture() {
+        Ok(processes) => processes,
+        Err(error) => {
+            return Ok(SettleSummary {
+                unresolved: vec![format!(
+                    "could not refresh processes before ending reconciliation: {error:#}"
+                )],
+                ..SettleSummary::default()
+            });
+        }
+    };
+    sessions::with_sessions_mut(path, |sessions| {
         let mut summary = SettleSummary::default();
         let mut kept = Vec::with_capacity(sessions.len());
         for mut session in sessions.drain(..) {
@@ -2199,9 +2289,42 @@ pub fn settle_endings(processes: &ProcessSnapshot) -> Result<SettleSummary> {
                 kept.push(session);
                 continue;
             }
-            match ending_verdict(&session, processes, terminal_executable(&session, terminal)) {
+            let Some((_, mounted)) = observed.iter().find(|(record, _)| record == &session) else {
+                kept.push(session);
+                continue;
+            };
+            match mounted {
+                Ok(true) => {
+                    if session.pid.is_some_and(|pid| {
+                        process::process_start_identity(pid).ok() == session.pid_started_at
+                    }) {
+                        session.mark_active();
+                    }
+                    kept.push(session);
+                    continue;
+                }
+                Err(error) => {
+                    summary.unresolved.push(format!(
+                        "could not reconcile ending {}: {error:#}",
+                        session.session_id
+                    ));
+                    kept.push(session);
+                    continue;
+                }
+                Ok(false) => {}
+            }
+            if retain_witnessed_ending(&mut session, &processes) {
+                summary.marked_recoverable += 1;
+                kept.push(session);
+                continue;
+            }
+            match ending_verdict(
+                &session,
+                &processes,
+                terminal_executable(&session, terminal),
+            ) {
                 EndingVerdict::Retire => {
-                    remember(&last_sessions_path, &session)?;
+                    remember(last_sessions_path, &session)?;
                     summary.retired += 1;
                 }
                 EndingVerdict::Recoverable => {
@@ -2380,6 +2503,18 @@ fn keep_unconfirmed_restore(record: &mut SessionRecord, previous: &SessionRecord
     record.mark_recoverable();
     record.restore_pending = false;
     true
+}
+
+fn retain_witnessed_ending(record: &mut SessionRecord, processes: &ProcessSnapshot) -> bool {
+    if record.state != SessionState::Ending
+        || record.crashed_by.is_none()
+        || record.pid.is_none()
+        || record.pid_started_at.is_none()
+        || session_tool_is_alive(record, processes)
+    {
+        return false;
+    }
+    keep_unconfirmed_restore(record, &record.clone())
 }
 
 fn retype_in_tab(
@@ -3541,6 +3676,8 @@ mod tests {
         previous.crashed_by = Some(libc::SIGKILL);
         for unloading_first in [false, true] {
             let mut record = previous.clone();
+            let _ = crate::continuation::take_restore_prompt(&mut record);
+            assert!(record.restore_prompt_taken);
             if unloading_first {
                 record.mark_ending();
                 assert_eq!(record.state, SessionState::Ending);
@@ -3549,6 +3686,7 @@ mod tests {
             assert_eq!(record.state, SessionState::Recoverable);
             assert!(!record.restore_pending);
             assert_eq!(record.crashed_by, Some(libc::SIGKILL));
+            assert!(record.restore_prompt_taken);
             assert_eq!(record.dead_at, previous.dead_at);
             record.mark_ending();
             assert_eq!(record.state, SessionState::Recoverable);
@@ -3579,6 +3717,324 @@ mod tests {
         let untouched = clean_end.clone();
         assert!(!keep_unconfirmed_restore(&mut clean_end, &previous));
         assert_eq!(clean_end, untouched);
+    }
+
+    #[test]
+    fn a_restore_consumes_its_prompt_before_the_replacement_is_owned_without_ending_the_old_record()
+    {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("sessions.json");
+        let mut interrupted = sample(crate::tool("codex"), "29.375");
+        interrupted.pid = Some(i32::MAX);
+        interrupted.pid_started_at = Some("Wed Jan 1 00:00:00 2020".into());
+        interrupted.mark_recoverable();
+        interrupted.crashed_by = Some(libc::SIGKILL);
+        sessions::register(&path, interrupted.clone()).unwrap();
+        let line = restore_line(&path, &interrupted.session_id).unwrap();
+        assert!(line.contains("codex resume"));
+        let taken = sessions::read_sessions(&path).unwrap().remove(0);
+        assert_eq!(taken.state, SessionState::Recoverable);
+        assert_eq!(taken.pid, interrupted.pid);
+        assert_eq!(taken.pid_started_at, interrupted.pid_started_at);
+        assert_eq!(taken.crashed_by, Some(libc::SIGKILL));
+        assert!(taken.restore_prompt_taken);
+        crate::commands::deregister::end_owned_record(
+            &path,
+            &folder.path().join("last.json"),
+            &taken,
+            false,
+        )
+        .unwrap();
+        let mut replacement = parked_codex(&folder, &interrupted.session_id);
+        wait_for_restore_owner(&path, &interrupted.session_id, None).unwrap();
+        let owned = sessions::read_sessions(&path).unwrap().remove(0);
+        assert_eq!(owned.state, SessionState::Active);
+        assert_eq!(owned.pid, Some(i32::try_from(replacement.id()).unwrap()));
+        assert_eq!(owned.crashed_by, None);
+        assert!(!owned.restore_prompt_taken);
+        assert!(!folder.path().join("last.json").exists());
+        replacement.kill().unwrap();
+        replacement.wait().unwrap();
+    }
+
+    #[test]
+    fn only_a_witnessed_dead_ending_is_kept_for_manual_recovery() {
+        let processes = ProcessSnapshot::capture().unwrap();
+        let mut ending = sample(crate::tool("codex"), "ended");
+        ending.pid = Some(i32::MAX);
+        ending.pid_started_at = Some("Wed Jan 1 00:00:00 2020".into());
+        ending.mark_recoverable();
+        ending.crashed_by = Some(libc::SIGKILL);
+        let _ = crate::continuation::take_restore_prompt(&mut ending);
+        ending.mark_ending();
+        let witnessed = ending.clone();
+        assert!(retain_witnessed_ending(&mut ending, &processes));
+        assert_eq!(ending.state, SessionState::Recoverable);
+        assert!(!ending.restore_pending);
+        assert!(ending.restore_prompt_taken);
+        assert_eq!(ending.pid_started_at, witnessed.pid_started_at);
+        let mut clean = witnessed.clone();
+        clean.crashed_by = None;
+        assert!(!retain_witnessed_ending(&mut clean, &processes));
+        assert_eq!(clean.state, SessionState::Ending);
+        let mut live = witnessed;
+        live.pid = Some(i32::try_from(std::process::id()).unwrap());
+        live.pid_started_at = process::process_start_identity(live.pid.unwrap()).ok();
+        assert!(!retain_witnessed_ending(&mut live, &processes));
+        assert_eq!(live.state, SessionState::Ending);
+    }
+
+    #[test]
+    fn ending_reconciliation_preserves_unknowns_and_rejects_obsolete_observations() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("sessions.json");
+        let last = folder.path().join("last.json");
+        let mut ending = sample(crate::tool("codex"), "ending");
+        ending.pid = Some(i32::try_from(std::process::id()).unwrap());
+        ending.pid_started_at = process::process_start_identity(ending.pid.unwrap()).ok();
+        ending.mark_ending();
+        ending.ending_at = Some(chrono::Utc::now() - chrono::Duration::seconds(20));
+        sessions::register(&path, ending.clone()).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let summary =
+            settle_endings_at(&path, &last, |_| anyhow::bail!("native lookup unavailable"))
+                .unwrap();
+        assert_eq!(summary.unresolved.len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(!last.exists());
+        settle_endings_at(&path, &last, |_| Ok(true)).unwrap();
+        assert_eq!(
+            sessions::read_sessions(&path).unwrap()[0].state,
+            SessionState::Active
+        );
+        sessions::register(&path, ending.clone()).unwrap();
+        settle_endings_at(&path, &last, |_| {
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path.with_extension("lock"))?;
+            lock.try_lock_exclusive()
+                .expect("native observation ran under the registry lock");
+            fs2::FileExt::unlock(&lock)?;
+            let mut newer = ending.clone();
+            newer.tool = crate::tool("muse");
+            newer.source = Some("new-owner".into());
+            sessions::register(&path, newer)?;
+            Ok(true)
+        })
+        .unwrap();
+        let newer = sessions::read_sessions(&path).unwrap().remove(0);
+        assert_eq!(newer.tool, crate::tool("muse"));
+        assert_eq!(newer.state, SessionState::Ending);
+        assert_eq!(newer.source.as_deref(), Some("new-owner"));
+        assert!(!last.exists());
+    }
+
+    #[test]
+    fn native_provider_rejections_and_ambiguity_cannot_retire_a_live_ending() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("sessions.json");
+        let last = folder.path().join("last.json");
+        let mut ending = sample(crate::tool("codex"), "ending");
+        ending.pid = Some(i32::try_from(std::process::id()).unwrap());
+        ending.pid_started_at = process::process_start_identity(ending.pid.unwrap()).ok();
+        ending.mark_ending();
+        ending.ending_at = Some(chrono::Utc::now() - chrono::Duration::seconds(20));
+        let direct = serde_json::json!({"thread":{"id":"ending","canAcceptDirectInput":true}});
+        let connected = serde_json::json!({"data":[{"name":"codex_tui","httpOrigin":"http://127.0.0.1:61224"}]});
+        let rejection = serde_json::json!({"code":-32603,"message":"native observation temporarily unavailable"});
+        for (read, statuses, listener) in [
+            (Err(rejection.clone()), Ok(connected.clone()), Some(1)),
+            (Ok(direct.clone()), Err(rejection), Some(1)),
+            (
+                Ok(direct.clone()),
+                Ok(serde_json::json!({"data":[]})),
+                Some(1),
+            ),
+            (
+                Ok(direct.clone()),
+                Ok(serde_json::json!({"data":[
+                    {"name":"codex_tui","httpOrigin":"http://127.0.0.1:61224"},
+                    {"name":"codex_tui","httpOrigin":"http://127.0.0.1:61225"}
+                ]})),
+                Some(1),
+            ),
+            (Ok(direct.clone()), Ok(connected.clone()), None),
+            (Ok(direct.clone()), Ok(connected), Some(i32::MAX)),
+            (
+                Ok(serde_json::json!({"thread":{"id":"another","canAcceptDirectInput":true}})),
+                Ok(serde_json::json!({"data":[]})),
+                Some(1),
+            ),
+            (
+                Ok(serde_json::json!({"thread":{"id":"ending","source":"exec"}})),
+                Ok(serde_json::json!({"data":[]})),
+                Some(1),
+            ),
+        ] {
+            sessions::register(&path, ending.clone()).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let summary = settle_endings_at(&path, &last, |record| {
+                crate::codex_server::client_evidence(
+                    &record.session_id,
+                    read.clone(),
+                    || Ok(statuses.clone()),
+                    |_| listener.context("native listener missing or ambiguous"),
+                )
+                .and_then(|client| ending_client_matches(record, client.map(|(pid, _)| pid)))
+            })
+            .unwrap();
+            assert_eq!(summary.retired, 0);
+            assert_eq!(summary.unresolved.len(), 1);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(!last.exists());
+        }
+        let summary = settle_endings_at(&path, &last, |record| {
+            crate::codex_server::client_evidence(
+                &record.session_id,
+                Ok(direct.clone()),
+                || Ok(Ok(serde_json::json!({"data":[{"name":"codex_tui","httpOrigin":"http://127.0.0.1:61224"}]}))),
+                |_| Ok(record.pid.unwrap()),
+            ).and_then(|client| ending_client_matches(record, client.map(|(pid, _)| pid)))
+        }).unwrap();
+        assert_eq!(summary.retired, 0);
+        assert_eq!(
+            sessions::read_sessions(&path).unwrap()[0].state,
+            SessionState::Active
+        );
+        assert!(!last.exists());
+        sessions::register(&path, ending.clone()).unwrap();
+        let summary = settle_endings_at(&path, &last, |record| {
+            crate::codex_server::client_evidence(
+                &record.session_id,
+                Ok(serde_json::json!({"thread":{"id":"ending","canAcceptDirectInput":false}})),
+                || panic!("a proven non-direct thread must not request MCP status"),
+                |_| panic!("a proven non-direct thread must not inspect a listener"),
+            )
+            .and_then(|client| ending_client_matches(record, client.map(|(pid, _)| pid)))
+        })
+        .unwrap();
+        assert_eq!(summary.retired, 1);
+        assert_eq!(
+            sessions::read_sessions(&path).unwrap(),
+            Vec::<SessionRecord>::new()
+        );
+    }
+
+    #[test]
+    fn a_live_identity_read_error_is_unknown_through_the_ending_consumer() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("sessions.json");
+        let last = folder.path().join("last.json");
+        let mut ending = sample(crate::tool("codex"), "identity-read-error");
+        ending.pid = Some(i32::try_from(std::process::id()).unwrap());
+        ending.pid_started_at = process::process_start_identity(ending.pid.unwrap()).ok();
+        ending.mark_ending();
+        ending.ending_at = Some(chrono::Utc::now() - chrono::Duration::seconds(20));
+        sessions::register(&path, ending).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let summary = settle_endings_at(&path, &last, |record| {
+            let observation = process::observed_identity(
+                record.pid_started_at.as_deref().unwrap(),
+                Err(anyhow::anyhow!("live process identity read failed")),
+            );
+            ending_identity_is_current(observation)
+        })
+        .unwrap();
+        assert_eq!(summary.unresolved.len(), 1);
+        assert_eq!(summary.retired, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!last.exists());
+        assert!(
+            !ending_identity_is_current(process::observed_identity("old", Ok("new".into())))
+                .unwrap()
+        );
+        assert!(
+            ending_identity_is_current(process::observed_identity("same", Ok("same".into())))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an existing throwaway Codex TUI for read-only helper timing"]
+    fn native_ending_reconciliation_timing() {
+        let pid = std::env::var("SESSION_GUARD_PROBE_PID")
+            .unwrap()
+            .parse::<i32>()
+            .unwrap();
+        let id = std::env::var("SESSION_GUARD_PROBE_SESSION").unwrap();
+        let live_path = paths::sessions_file().unwrap();
+        let original = sessions::read_sessions(&live_path).unwrap();
+        let mut fixture = original
+            .iter()
+            .find(|record| record.session_id == id && record.pid == Some(pid))
+            .unwrap()
+            .clone();
+        fixture.mark_ending();
+        fixture.ending_at = Some(chrono::Utc::now() - chrono::Duration::seconds(20));
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("sessions.json");
+        let last = folder.path().join("last.json");
+        let mut measurements = Vec::new();
+        for pair in 0..12 {
+            for native in if pair % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            } {
+                sessions::register(&path, fixture.clone()).unwrap();
+                let started = Instant::now();
+                let summary = if native {
+                    settle_endings_at(&path, &last, mounted_served_end).unwrap()
+                } else {
+                    settle_endings_at(&path, &last, |_| Ok(false)).unwrap()
+                };
+                let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(summary.unresolved, Vec::<String>::new());
+                if native {
+                    let record = sessions::read_sessions(&path).unwrap().remove(0);
+                    assert_eq!(record.state, SessionState::Active);
+                    assert_eq!(record.pid_started_at, fixture.pid_started_at);
+                } else {
+                    assert_eq!(summary.retired, 1);
+                }
+                measurements
+                    .push(serde_json::json!({"pair":pair,"native":native,"milliseconds":elapsed}));
+            }
+        }
+        let current = sessions::read_sessions(&live_path).unwrap();
+        for before in &original {
+            let after = current
+                .iter()
+                .find(|record| record.session_id == before.session_id)
+                .unwrap();
+            assert_eq!(
+                (
+                    after.tool,
+                    after.pid,
+                    &after.pid_started_at,
+                    after.shell_pid,
+                    &after.shell_pid_started_at,
+                    &after.directory,
+                    &after.transcript_path,
+                    &after.terminal_tab
+                ),
+                (
+                    before.tool,
+                    before.pid,
+                    &before.pid_started_at,
+                    before.shell_pid,
+                    &before.shell_pid_started_at,
+                    &before.directory,
+                    &before.transcript_path,
+                    &before.terminal_tab
+                )
+            );
+        }
+        println!(
+            "{}",
+            serde_json::json!({"fixtureOnlyNativeEndingTiming":measurements,"actualEvent":false,"liveRegistryIdentitiesUnchanged":original.len()})
+        );
     }
 
     fn rex_tab() -> crate::adapters::TerminalTab {

@@ -585,7 +585,14 @@ pub fn process_identity_status(pid: i32, expected_start: &str) -> ProcessIdentit
         return ProcessIdentityStatus::Gone;
     }
 
-    match process_start_identity(pid) {
+    observed_identity(expected_start, process_start_identity(pid))
+}
+
+pub(crate) fn observed_identity(
+    expected_start: &str,
+    observation: Result<String>,
+) -> ProcessIdentityStatus {
+    match observation {
         Ok(actual_start) if actual_start == expected_start => ProcessIdentityStatus::Alive,
         // The PID exists but belongs to a process started at a different time.
         Ok(_) => ProcessIdentityStatus::Gone,
@@ -705,11 +712,13 @@ pub fn socket_peer_pid(socket: &impl std::os::fd::AsRawFd) -> Option<i32> {
 }
 
 pub fn loopback_listener(port: u16, candidates: &[i32]) -> Option<i32> {
-    candidates.iter().copied().find(|&pid| {
+    let mut matching = candidates.iter().copied().filter(|&pid| {
         socket_descriptors(pid)
             .into_iter()
             .any(|descriptor| listens_on_loopback(pid, descriptor, port))
-    })
+    });
+    let owner = matching.next()?;
+    matching.all(|pid| pid == owner).then_some(owner)
 }
 
 fn socket_descriptors(pid: i32) -> Vec<i32> {
@@ -1006,6 +1015,33 @@ mod tests {
         assert!(snapshot.identity_matches(pid, &identity));
         assert!(!snapshot.identity_matches(pid, "Wed Jan 1 00:00:00 2020"));
         assert!(!snapshot.is_alive(-1));
+    }
+
+    #[test]
+    fn a_listener_shared_by_two_processes_has_no_unique_owner() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let own = i32::try_from(std::process::id()).unwrap();
+        let descriptor = listener.as_raw_fd();
+        let mut command = Command::new("/bin/sleep");
+        command.arg("29");
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(descriptor, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let child_pid = i32::try_from(child.id()).unwrap();
+        assert_eq!(loopback_listener(port, &[own, own]), Some(own));
+        assert_eq!(loopback_listener(port, &[own, child_pid]), None);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(loopback_listener(port, &[own, child_pid]), Some(own));
     }
 
     #[test]

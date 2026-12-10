@@ -188,17 +188,21 @@ pub fn should_continue(record: &SessionRecord) -> bool {
 }
 
 fn was_interrupted(record: &SessionRecord) -> bool {
-    record.restore_pending || record.state != SessionState::Recoverable
+    !record.restore_prompt_taken
+        && (record.restore_pending || record.state != SessionState::Recoverable)
 }
 
-/// The prompt a restore sends, taken from the record along with the state it
-/// came from, so no later restore sends it again.
+/// Consumes the interrupted owner's prompt without claiming its replacement is alive.
 pub fn take_restore_prompt(record: &mut SessionRecord) -> Option<String> {
     let prompt = restore_prompt(record);
-    record.mark_active();
+    consume_restore_prompt(record);
+    prompt
+}
+
+pub fn consume_restore_prompt(record: &mut SessionRecord) {
+    record.restore_prompt_taken = true;
     record.activity = None;
     record.background_tasks = None;
-    prompt
 }
 
 pub fn restore_prompt(record: &SessionRecord) -> Option<String> {
@@ -863,6 +867,62 @@ mod tests {
         assert_eq!(restore_prompt(&record), None);
         record.background_tasks = None;
         assert_eq!(restore_prompt(&record), None);
+    }
+
+    #[test]
+    fn consuming_a_prompt_preserves_the_unconfirmed_crash_owner_across_restart() {
+        for tool in crate::Tool::all() {
+            let mut pending = record(tool.spec().id);
+            pending.crashed_by = Some(libc::SIGKILL);
+            pending.background_tasks = Some(vec![BackgroundTask {
+                id: "retained-work".into(),
+                kind: "shell".into(),
+                description: "existing work".into(),
+                unknown_fields: UnknownFields::new(),
+            }]);
+            let previous = pending.clone();
+            assert!(take_restore_prompt(&mut pending).is_some());
+            assert_eq!(pending.state, SessionState::Recoverable);
+            assert_eq!(pending.pid, previous.pid);
+            assert_eq!(pending.pid_started_at, previous.pid_started_at);
+            assert_eq!(pending.dead_at, previous.dead_at);
+            assert_eq!(pending.recoverable_until, previous.recoverable_until);
+            assert_eq!(pending.crashed_by, Some(libc::SIGKILL));
+            assert!(pending.restore_pending);
+            let saved = serde_json::to_value(&pending).unwrap();
+            let mut restored: SessionRecord = serde_json::from_value(saved).unwrap();
+            assert!(restored.restore_prompt_taken);
+            assert_eq!(take_restore_prompt(&mut restored), None);
+            restored.mark_ending();
+            restored.mark_recoverable();
+            assert!(restored.restore_prompt_taken);
+        }
+    }
+
+    #[test]
+    fn a_background_prompt_is_only_consumed_after_its_launch_succeeds() {
+        let mut pending = record("grok");
+        pending.background_tasks = Some(vec![BackgroundTask {
+            id: "retained-work".into(),
+            kind: "workflow".into(),
+            description: "existing work".into(),
+            unknown_fields: UnknownFields::new(),
+        }]);
+        let before = pending.clone();
+        assert!(restore_prompt(&pending).is_some());
+        assert_eq!(pending, before);
+        assert!(!pending.restore_prompt_taken);
+        pending.pid = Some(43);
+        pending.pid_started_at = Some("Thu Jan 2 00:00:00 2020".into());
+        pending.mark_active();
+        let owner = pending.pid_started_at.clone();
+        consume_restore_prompt(&mut pending);
+        assert_eq!(pending.state, SessionState::Active);
+        assert_eq!(pending.pid, Some(43));
+        assert_eq!(pending.pid_started_at, owner);
+        assert!(pending.restore_prompt_taken);
+        pending.mark_recoverable();
+        assert!(!pending.restore_prompt_taken);
     }
 
     #[test]
