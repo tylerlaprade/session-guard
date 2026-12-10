@@ -31,9 +31,10 @@ pub(crate) const ACTIVITY_COMMAND: &str = "@SESSION_GUARD@ activity";
 // `claude` launched inside a VS Code integrated terminal is still "cli".
 // (Headless remote workers never register via hooks anyway; the process scan
 // tracks them.)
-pub(crate) const CLAUDE_REGISTER: &str = r#"[ "$CLAUDE_CODE_ENTRYPOINT" = cli ] || exit 0; tool_pid="$PPID"; shell_pid="$(ps -o ppid= -p "$tool_pid" | tr -d ' ')"; if [ -n "$shell_pid" ]; then @SESSION_GUARD@ register --tool claude --pid "$tool_pid" --shell-pid "$shell_pid"; else @SESSION_GUARD@ register --tool claude --pid "$tool_pid"; fi"#;
+pub(crate) const CLAUDE_REGISTER: &str = r#"[ "$CLAUDE_CODE_ENTRYPOINT" = cli ] || exit 0; exec @SESSION_GUARD@ register --tool claude --pid "$PPID""#;
 pub(crate) const CLAUDE_DEREGISTER: &str = "@SESSION_GUARD@ deregister";
-pub(crate) const CODEX_REGISTER: &str = r#"tool_pid="$PPID"; shell_pid="$(ps -o ppid= -p "$tool_pid" | tr -d ' ')"; if [ -n "$shell_pid" ]; then @SESSION_GUARD@ register --tool codex --pid "$tool_pid" --shell-pid "$shell_pid"; else @SESSION_GUARD@ register --tool codex --pid "$tool_pid"; fi"#;
+pub(crate) const CODEX_REGISTER: &str =
+    r#"exec @SESSION_GUARD@ register --tool codex --pid "$PPID""#;
 pub(crate) const CODEX_DEREGISTER: &str = "@SESSION_GUARD@ deregister";
 // Grok expands $VAR / ${VAR} in hook `command` strings and fails the hook when
 // the var is unset. $PPID is a shell special, not an env var, so inline Claude-

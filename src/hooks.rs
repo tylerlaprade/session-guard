@@ -1433,7 +1433,7 @@ SessionEnd = [{{ hooks = [{{ type = 'command', command = '{OLD_CODEX_DEREGISTER_
 
     #[test]
     fn only_exact_renderings_of_a_template_are_recognized() {
-        let template = CLAUDE_REGISTER;
+        let template = "@SESSION_GUARD@ register; @SESSION_GUARD@ deregister";
         assert!(is_rendering_of(&test_binary().command(template), template));
         assert!(is_rendering_of(
             &template.replace(SESSION_GUARD, "/x/sg"),
