@@ -4,6 +4,7 @@ use crate::{paths, process};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::Duration;
 use tungstenite::{Message, WebSocket};
 
@@ -13,13 +14,110 @@ const TASK_TOOLS_SERVER: &str = "codex_tui";
 const CLIENT_NAME: &str = "codex_app_server_daemon";
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Debug, Eq, PartialEq)]
+enum Frontend {
+    Terminal,
+    Server,
+    Other,
+}
+
+fn frontend(arguments: &[String]) -> Frontend {
+    if arguments
+        .first()
+        .and_then(|name| Path::new(name).file_name())
+        .is_none_or(|name| name != "codex")
+    {
+        return Frontend::Other;
+    }
+    let mut arguments = arguments.iter().skip(1).peekable();
+    while let Some(argument) = arguments.next() {
+        let (option, value) = argument
+            .split_once('=')
+            .map_or((argument.as_str(), None), |(name, value)| {
+                (name, Some(value))
+            });
+        match option {
+            "-i" | "--image" => {
+                if value.is_none() {
+                    let mut images = 0;
+                    while arguments.peek().is_some_and(|name| !name.starts_with('-')) {
+                        let _ = arguments.next();
+                        images += 1;
+                    }
+                    if images == 0 {
+                        return Frontend::Other;
+                    }
+                }
+            }
+            "-c"
+            | "--config"
+            | "--enable"
+            | "--disable"
+            | "--remote"
+            | "--remote-auth-token-env"
+            | "--env"
+            | "-m"
+            | "--model"
+            | "--local-provider"
+            | "-p"
+            | "--profile"
+            | "-s"
+            | "--sandbox"
+            | "-C"
+            | "--cd"
+            | "--add-dir"
+            | "-a"
+            | "--ask-for-approval" => {
+                if value.is_none() && arguments.next().is_none() {
+                    return Frontend::Other;
+                }
+            }
+            "--strict-config"
+            | "--cloud"
+            | "--oss"
+            | "--approve-for-me"
+            | "--dangerously-bypass-approvals-and-sandbox"
+            | "--dangerously-bypass-hook-trust"
+            | "--worktree"
+            | "--search"
+            | "--no-alt-screen"
+            | "--no-daemon" => {}
+            "--" | "agents" | "resume" | "fork" => return Frontend::Terminal,
+            "app-server" => return Frontend::Server,
+            "exec" | "e" | "review" | "login" | "logout" | "mcp" | "plugin" | "remote-control"
+            | "app" | "completion" | "update" | "doctor" | "sandbox" | "debug" | "queue"
+            | "archive" | "delete" | "migrate-rollouts" | "migrate-nfs-db" | "unarchive"
+            | "exec-server" | "features" | "help" => {
+                return Frontend::Other;
+            }
+            _ if argument.starts_with('-') => {
+                if !["-c", "-i", "-m", "-p", "-s", "-C", "-a"]
+                    .iter()
+                    .any(|prefix| argument.starts_with(prefix) && argument.len() > prefix.len())
+                {
+                    return Frontend::Other;
+                }
+            }
+            _ => return Frontend::Terminal,
+        }
+    }
+    Frontend::Terminal
+}
+
 pub(crate) fn is_server(pid: i32) -> bool {
+    process::process_arguments(pid)
+        .is_some_and(|arguments| frontend(&arguments) == Frontend::Server)
+}
+
+pub(crate) fn accepts_hook(pid: i32) -> bool {
     process::process_arguments(pid).is_some_and(|arguments| {
-        arguments
-            .iter()
-            .skip(1)
-            .any(|argument| argument == "app-server")
+        matches!(frontend(&arguments), Frontend::Terminal | Frontend::Server)
     })
+}
+
+fn is_terminal(pid: i32) -> bool {
+    process::process_arguments(pid)
+        .is_some_and(|arguments| frontend(&arguments) == Frontend::Terminal)
 }
 
 pub(crate) fn serving(tool: Tool) -> Option<i32> {
@@ -41,7 +139,10 @@ pub(crate) fn client(thread: &ServedThread) -> Result<Option<i32>> {
     };
     if let Err(error) = connection.request(
         "initialize",
-        &json!({"clientInfo": {"name": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION")}}),
+        &json!({
+            "clientInfo": {"name": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION")},
+            "capabilities": {"experimentalApi": true}
+        }),
     )? {
         bail!("Codex app-server rejected initialize: {error}");
     }
@@ -53,7 +154,7 @@ pub(crate) fn client(thread: &ServedThread) -> Result<Option<i32>> {
     else {
         return Ok(None);
     };
-    if !opened_by_a_client(&read) {
+    if !accepts_direct_input(&read)? {
         return Ok(None);
     }
     let Ok(statuses) = connection.request(
@@ -66,17 +167,33 @@ pub(crate) fn client(thread: &ServedThread) -> Result<Option<i32>> {
     let Some(port) = task_tools_port(&statuses) else {
         return Ok(None);
     };
-    Ok(process::loopback_listener(
-        port,
-        &process::pids_named(thread.tool.spec().binary),
-    ))
+    Ok(
+        process::loopback_listener(port, &process::pids_named(thread.tool.spec().binary))
+            .filter(|&pid| is_terminal(pid)),
+    )
 }
 
-fn opened_by_a_client(read: &Value) -> bool {
-    matches!(
-        read.pointer("/thread/source").and_then(Value::as_str),
-        Some("cli" | "vscode")
-    )
+fn accepts_direct_input(read: &Value) -> Result<bool> {
+    if ["parentThreadId", "attachedToThreadId"]
+        .iter()
+        .any(|field| {
+            read.get("thread")
+                .and_then(|thread| thread.get(field))
+                .is_some_and(|value| !value.is_null())
+        })
+    {
+        return Ok(false);
+    }
+    match read.pointer("/thread/canAcceptDirectInput") {
+        Some(Value::Bool(direct)) => Ok(*direct),
+        Some(Value::Null) => Ok(false),
+        // Older servers expose birth source but not the live direct-input capability.
+        None => Ok(matches!(
+            read.pointer("/thread/source").and_then(Value::as_str),
+            Some("cli" | "vscode")
+        )),
+        Some(_) => bail!("Codex returned an invalid direct-input capability"),
+    }
 }
 
 fn task_tools_port(statuses: &Value) -> Option<u16> {
@@ -162,13 +279,43 @@ impl Drop for Connection {
 
 #[cfg(test)]
 mod tests {
-    use super::{opened_by_a_client, task_tools_port};
+    use super::{Frontend, accepts_direct_input, frontend, task_tools_port};
     use serde_json::json;
 
     #[test]
-    fn only_threads_a_client_opened_are_eligible() {
+    fn current_direct_input_does_not_depend_on_the_birth_frontend() {
+        for source in [
+            json!("cli"),
+            json!("vscode"),
+            json!("exec"),
+            json!("appServer"),
+        ] {
+            assert!(
+                accepts_direct_input(&json!({"thread": {
+                    "source": source, "canAcceptDirectInput": true,
+                    "parentThreadId": null, "attachedToThreadId": null
+                }}))
+                .unwrap()
+            );
+        }
+        for field in ["parentThreadId", "attachedToThreadId"] {
+            let mut read = json!({"thread": {"canAcceptDirectInput": true}});
+            read["thread"][field] = json!("parent");
+            assert!(!accepts_direct_input(&read).unwrap());
+        }
+        assert!(
+            !accepts_direct_input(&json!({"thread": {"canAcceptDirectInput": false}})).unwrap()
+        );
+        assert!(!accepts_direct_input(&json!({"thread": {"canAcceptDirectInput": null}})).unwrap());
+        assert!(
+            accepts_direct_input(&json!({"thread": {"canAcceptDirectInput": "unknown"}})).is_err()
+        );
+    }
+
+    #[test]
+    fn older_servers_keep_the_existing_conservative_birth_source_gate() {
         for source in [json!("cli"), json!("vscode")] {
-            assert!(opened_by_a_client(&json!({"thread": {"source": source}})));
+            assert!(accepts_direct_input(&json!({"thread": {"source": source}})).unwrap());
         }
         for source in [
             json!({"subAgent": {"thread_spawn": {"parent_thread_id": "root", "depth": 1}}}),
@@ -179,11 +326,70 @@ mod tests {
             json!("unknown"),
         ] {
             assert!(
-                !opened_by_a_client(&json!({"thread": {"source": source}})),
+                !accepts_direct_input(&json!({"thread": {"source": source}})).unwrap(),
                 "{source}"
             );
         }
-        assert!(!opened_by_a_client(&json!({})));
+        assert!(!accepts_direct_input(&json!({})).unwrap());
+    }
+
+    fn arguments(values: &[&str]) -> Vec<String> {
+        values.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn current_native_terminal_commands_include_historical_exec_resumes() {
+        for values in [
+            vec!["codex"],
+            vec!["codex", "explain this file"],
+            vec!["codex", "--", "exec"],
+            vec!["codex", "-p", "exec", "resume", "native-session"],
+            vec!["codex", "--profile", "app-server"],
+            vec!["codex", "--model=app-server"],
+            vec!["codex", "-ceffort=high", "fork", "native-session"],
+            vec!["codex", "--image", "a", "b", "exec"],
+            vec!["codex", "--image", "a", "app-server"],
+            vec![
+                "codex",
+                "--sandbox",
+                "read-only",
+                "resume",
+                "native-session",
+            ],
+        ] {
+            assert_eq!(
+                frontend(&arguments(&values)),
+                Frontend::Terminal,
+                "{values:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_headless_and_unknown_arguments_are_not_terminal_clients() {
+        for values in [
+            vec!["codex", "exec", "--json"],
+            vec!["codex", "--no-daemon", "e", "--ephemeral"],
+            vec!["codex", "--image=a", "exec"],
+            vec!["codex", "-ia", "exec"],
+            vec!["codex", "--image", "a", "--model", "sample", "exec"],
+            vec!["codex", "--unknown", "resume", "native-session"],
+            vec!["codex", "--model"],
+            vec!["codex", "--image"],
+            vec!["other", "app-server"],
+        ] {
+            assert_eq!(frontend(&arguments(&values)), Frontend::Other, "{values:?}");
+        }
+        for values in [
+            vec!["codex", "app-server", "daemon", "run"],
+            vec!["codex", "--profile", "app-server", "app-server"],
+        ] {
+            assert_eq!(
+                frontend(&arguments(&values)),
+                Frontend::Server,
+                "{values:?}"
+            );
+        }
     }
 
     #[test]

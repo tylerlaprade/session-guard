@@ -169,12 +169,8 @@ fn run_with_input(
         .zip(pid)
         .filter(|(server, parent)| !explicit_session && (server.is_server)(*parent));
 
-    // Some harnesses fire these hooks from frontends that never hold a
-    // terminal tab — the Codex desktop app, its automations, `codex exec`,
-    // subagents. The hook payload does not say which frontend owns the
-    // thread, so the harness supplies a gate that reads the transcript (see
-    // `Discovery::accept`). No readable transcript also disqualifies: resume
-    // needs one, so the session could never be restored anyway.
+    // Rollout source records birth, so it cannot identify a later interactive resume.
+    // Harnesses without a live process gate still need their transcript frontend filter.
     let accept = match &tool.spec().discovery {
         Discovery::Jsonl { accept, .. } => *accept,
         _ => None,

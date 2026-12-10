@@ -425,7 +425,7 @@ pub static HARNESSES: &[Harness] = &[
             deregister: CODEX_DEREGISTER,
         },
         session_id_env: Some("CODEX_THREAD_ID"),
-        accept_hook_process: None,
+        accept_hook_process: Some(crate::codex_server::accepts_hook),
         thread_server: Some(ThreadServer {
             is_server: crate::codex_server::is_server,
             serving: crate::codex_server::serving,
