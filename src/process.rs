@@ -9,6 +9,12 @@ pub struct ProcInfo {
     pub command: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProcessLaunch {
+    pub executable: std::path::PathBuf,
+    pub arguments: Vec<String>,
+}
+
 pub fn pid_is_alive(pid: i32) -> bool {
     if pid <= 0 {
         return false;
@@ -222,6 +228,38 @@ pub fn memory_pressure_is_critical() -> bool {
 #[cfg(target_os = "macos")]
 pub fn process_arguments(pid: i32) -> Option<Vec<String>> {
     parse_process_arguments(&process_arguments_buffer(pid)?)
+}
+
+#[cfg(target_os = "macos")]
+pub fn process_launch(pid: i32) -> Option<ProcessLaunch> {
+    let started = process_start_identity(pid).ok()?;
+    let buffer = process_arguments_buffer(pid)?;
+    // proc_pidpath's maximum path buffer is 4096 bytes on macOS.
+    let mut executable = [0_u8; 4096];
+    let length = unsafe {
+        libc::proc_pidpath(
+            pid,
+            executable.as_mut_ptr().cast(),
+            u32::try_from(executable.len()).ok()?,
+        )
+    };
+    let length = usize::try_from(length).ok().filter(|length| *length > 0)?;
+    let raw = executable.get(..length)?.split(|byte| *byte == 0).next()?;
+    let launch = ProcessLaunch {
+        executable: String::from_utf8(raw.to_vec()).ok()?.into(),
+        arguments: parse_process_arguments(&buffer)?,
+    };
+    (process_start_identity(pid).ok() == Some(started)).then_some(launch)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn process_launch(pid: i32) -> Option<ProcessLaunch> {
+    let started = process_start_identity(pid).ok()?;
+    let launch = ProcessLaunch {
+        executable: std::fs::read_link(format!("/proc/{pid}/exe")).ok()?,
+        arguments: process_arguments(pid)?,
+    };
+    (process_start_identity(pid).ok() == Some(started)).then_some(launch)
 }
 
 /// Several variables from one read of a process's environment.
@@ -930,6 +968,19 @@ mod tests {
     }
 
     #[test]
+    fn arguments_keep_the_invoked_launcher_separate_from_argv_zero() {
+        let mut buffer = 2_i32.to_ne_bytes().to_vec();
+        buffer.extend_from_slice(
+            b"/home/test/.local/bin/grok\0\0grok\0--no-leader\0HOME=/home/test\0",
+        );
+        assert_eq!(
+            parse_process_arguments(&buffer),
+            Some(vec!["grok".to_string(), "--no-leader".to_string()])
+        );
+        assert!(parse_process_arguments(&buffer[..10]).is_none());
+    }
+
+    #[test]
     fn environment_follows_the_arguments_up_to_the_first_empty_string() {
         let mut buffer = 2_i32.to_ne_bytes().to_vec();
         buffer.extend_from_slice(
@@ -990,6 +1041,9 @@ mod tests {
             process_directory(pid),
             Some(std::env::current_dir().unwrap())
         );
+        let launch = process_launch(pid).unwrap();
+        assert_eq!(launch.executable, std::env::current_exe().unwrap());
+        assert_eq!(launch.arguments, std::env::args().collect::<Vec<_>>());
     }
 
     use super::*;

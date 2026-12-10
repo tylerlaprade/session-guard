@@ -39,8 +39,6 @@ pub(crate) const CODEX_DEREGISTER: &str = "@SESSION_GUARD@ deregister";
 // Grok expands $VAR / ${VAR} in hook `command` strings and fails the hook when
 // the var is unset. $PPID is a shell special, not an env var, so inline Claude-
 // style commands break. Keep the register logic in a companion script instead.
-// Grok 1.0.13+ also injects GROK_SESSION_ID / GROK_WORKSPACE_ROOT; the script
-// passes those as flags because stdin JSON field names have moved.
 pub(crate) const GROK_REGISTER_SCRIPT_NAME: &str = "session-guard-register.sh";
 pub(crate) const GROK_HOOKS_FILE_NAME: &str = "session-guard.json";
 pub(crate) const GROK_REGISTER_SCRIPT: &str = include_str!("grok_register.sh");
@@ -476,13 +474,15 @@ pub static HARNESSES: &[Harness] = &[
             deregister: GROK_DEREGISTER,
         },
         session_id_env: Some("GROK_SESSION_ID"),
-        accept_hook_process: None,
+        accept_hook_process: Some(grok_accepts_hook),
         thread_server: None,
-        identifies_process: None,
+        identifies_process: Some(grok_process),
         session_id_from_process: None,
         discover_process: None,
         is_unused_spare: None,
-        install_note: None,
+        install_note: Some(
+            "Grok's shared leader does not expose a verified terminal owner; only direct interactive processes register for terminal recovery.",
+        ),
         background: None,
     },
     Harness {
@@ -677,6 +677,174 @@ fn interactive_arguments(
     true
 }
 
+fn grok_accepts_hook(pid: i32) -> bool {
+    grok_launch(pid).is_some_and(|launch| grok_accepts_arguments(&launch.arguments))
+}
+
+fn grok_process(process: &ProcInfo) -> bool {
+    process.command.contains("grok") && grok_launch(process.pid).is_some()
+}
+
+fn grok_launch(pid: i32) -> Option<crate::process::ProcessLaunch> {
+    let launch = crate::process::process_launch(pid)?;
+    let home = crate::paths::home_dir().ok()?;
+    (!launch.arguments.is_empty() && grok_executable(&launch.executable, &home)).then_some(launch)
+}
+
+fn grok_executable(path: &Path, home: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if name == "grok" {
+        return true;
+    }
+    let Ok(downloads) = home.join(".grok/downloads").canonicalize() else {
+        return false;
+    };
+    name.starts_with("grok-") && path.parent() == Some(downloads.as_path())
+}
+
+fn grok_accepts_arguments(arguments: &[String]) -> bool {
+    let values = &[
+        "--add-dir",
+        "--agent",
+        "--agents",
+        "--allow",
+        "--allowedTools",
+        "--allowed-tools",
+        "--cwd",
+        "--debug-file",
+        "--deny",
+        "--disallowed-tools",
+        "--disallowedTools",
+        "--json-schema",
+        "--leader-socket",
+        "--model",
+        "-m",
+        "--max-turns",
+        "--output-format",
+        "--permission-mode",
+        "--reasoning-effort",
+        "--effort",
+        "--resume",
+        "-r",
+        "--rules",
+        "--session-id",
+        "-s",
+        "--sandbox",
+        "--system-prompt",
+        "--system-prompt-file",
+        "--system-prompt-override",
+        "--tools",
+        "--worktree",
+        "-w",
+        "--worktree-ref",
+        "--ref",
+    ];
+    let switches = &[
+        "--always-approve",
+        "--continue",
+        "--debug",
+        "--disable-web-search",
+        "--fork-session",
+        "--fullscreen",
+        "--include-partial-messages",
+        "--memory-flush",
+        "--minimal",
+        "--no-alt-screen",
+        "--no-leader",
+        "--no-memory",
+        "--no-plan",
+        "--no-subagents",
+        "--oauth",
+        "--restore-code",
+        "--verbatim",
+    ];
+    let commands = &[
+        "agent",
+        "clone",
+        "completions",
+        "doctor",
+        "du",
+        "disk-usage",
+        "export",
+        "help",
+        "inspect",
+        "leader",
+        "login",
+        "logout",
+        "mcp",
+        "memory",
+        "models",
+        "plugin",
+        "sessions",
+        "setup",
+        "trace",
+        "update",
+        "usage",
+        "version",
+        "v",
+        "worker",
+        "worktree",
+        "wrap",
+    ];
+    let mut remaining = arguments.iter().skip(1).peekable();
+    let mut prompt = false;
+    while let Some(argument) = remaining.next() {
+        if argument == "--" {
+            return true;
+        }
+        if argument.starts_with("--") {
+            let (name, value) = argument
+                .split_once('=')
+                .map_or((argument.as_str(), None), |(name, value)| {
+                    (name, Some(value))
+                });
+            if values.contains(&name) {
+                if value.is_none() {
+                    if matches!(name, "--resume" | "--worktree") {
+                        if remaining.peek().is_some_and(|next| !next.starts_with('-')) {
+                            let _ = remaining.next();
+                        }
+                    } else if remaining.next().is_none() {
+                        return false;
+                    }
+                }
+            } else if !switches.contains(&name) {
+                return false;
+            }
+        } else if let Some(short) = argument.strip_prefix('-') {
+            let mut flags = short.chars().peekable();
+            while let Some(flag) = flags.next() {
+                match flag {
+                    'c' => {}
+                    'm' | 's' => {
+                        if flags.peek().is_none() && remaining.next().is_none() {
+                            return false;
+                        }
+                        break;
+                    }
+                    'r' | 'w' => {
+                        if flags.peek().is_none()
+                            && remaining.peek().is_some_and(|next| !next.starts_with('-'))
+                        {
+                            let _ = remaining.next();
+                        }
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+        } else {
+            if !prompt && commands.contains(&argument.as_str()) {
+                return false;
+            }
+            prompt = true;
+        }
+    }
+    true
+}
+
 fn muse_accepts_hook(pid: i32) -> bool {
     crate::process::process_arguments(pid).is_some_and(|arguments| {
         arguments
@@ -848,6 +1016,7 @@ pub fn name_list() -> String {
 #[cfg(test)]
 mod tests {
     use super::{HARNESSES, Integration, name_list};
+    use std::path::Path;
 
     #[test]
     fn ids_and_binaries_are_unique() {
@@ -969,5 +1138,75 @@ mod tests {
         assert!(!super::antigravity_accepts_arguments(&arguments(&[
             "agy", "acp"
         ])));
+    }
+
+    #[test]
+    fn grok_recovery_accepts_native_tuis_and_not_shared_backends() {
+        let arguments = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect::<Vec<_>>()
+        };
+        for values in [
+            vec!["grok"],
+            vec!["grok", "--resume", "session-id"],
+            vec!["grok", "--no-leader"],
+            vec!["grok", "--cwd", "/work", "--session-id", "session-id"],
+            vec!["grok", "Explain -p and --single without running them"],
+            vec!["grok", "--rules=-p", "explain", "agent"],
+            vec!["grok", "--rules=--leader", "explain"],
+            vec!["grok", "Explain --leader without enabling it"],
+            vec!["grok", "explain", "agent"],
+            vec!["grok", "--", "-p"],
+            vec!["grok", "--", "--leader"],
+        ] {
+            assert!(
+                super::grok_accepts_arguments(&arguments(&values)),
+                "{values:?}"
+            );
+        }
+        for values in [
+            vec!["grok", "agent", "leader", "--relay-on-demand"],
+            vec!["grok", "--leader"],
+            vec!["grok", "explain", "--leader"],
+            vec!["grok", "--cwd", "/work", "agent", "leader"],
+            vec!["grok", "-p", "probe"],
+            vec!["grok", "-pprobe"],
+            vec!["grok", "-cp", "probe"],
+            vec!["grok", "hello", "-p"],
+            vec!["grok", "--resume", "-p", "probe"],
+            vec!["grok", "--single=probe"],
+            vec!["grok", "--prompt-file", "/work/prompt"],
+            vec!["grok", "--prompt-json", "[]"],
+            vec!["grok", "--unknown-new-mode"],
+        ] {
+            assert!(
+                !super::grok_accepts_arguments(&arguments(&values)),
+                "{values:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn grok_uses_owned_native_downloads_instead_of_the_argv_zero_label() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let downloads = home.join(".grok/downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let native = downloads
+            .canonicalize()
+            .unwrap()
+            .join("grok-1.0.106-macos-aarch64");
+        assert!(super::grok_executable(&native, &home));
+        assert!(super::grok_executable(
+            Path::new("/usr/local/bin/grok"),
+            &home
+        ));
+        assert!(!super::grok_executable(
+            Path::new("/tmp/grok-1.0.106-macos-aarch64"),
+            &home
+        ));
+        assert!(!super::grok_executable(&downloads.join("not-grok"), &home));
     }
 }

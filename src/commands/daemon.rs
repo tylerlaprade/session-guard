@@ -1606,6 +1606,11 @@ fn running(session: &SessionRecord, found: Found, listed: &[ProcInfo]) -> Option
                 None => {
                     argv.contains(&session.session_id.as_str())
                         && session.tool.spec().owns_process(candidate)
+                        && session
+                            .tool
+                            .spec()
+                            .accept_hook_process
+                            .is_none_or(|accept| accept(candidate.pid))
                 }
             }
         })

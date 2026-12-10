@@ -116,7 +116,7 @@ fn run_with_input(
     hook_input: Option<HookInput>,
 ) -> Result<()> {
     // An explicit --session-id is an operator decision; only hook-driven
-    // registrations get the Codex frontend filter below (a hook cannot say
+    // registrations get the native frontend filters below (a hook cannot say
     // which frontend owns the thread, an operator can).
     let explicit_session = session_id.is_some();
     if !explicit_session

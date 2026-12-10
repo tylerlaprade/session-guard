@@ -1424,11 +1424,10 @@ SessionEnd = [{{ hooks = [{{ type = 'command', command = '{OLD_CODEX_DEREGISTER_
             &test_binary().command(GROK_DEREGISTER)
         ));
         let script = fs::read_to_string(&script_path).unwrap();
-        assert!(script.contains("GROK_SESSION_ID"));
-        assert!(script.contains("GROK_WORKSPACE_ROOT"));
-        assert!(script.contains("/bin/ps"));
-
-        assert!(script.contains("set -- ${HOME}/.cargo/bin/session-guard register"));
+        assert_eq!(
+            script,
+            "#!/bin/sh\nexec ${HOME}/.cargo/bin/session-guard register --tool grok --pid \"$PPID\"\n"
+        );
 
         // Grok expands $VAR in the JSON command field and fails the hook when
         // the variable is unset (e.g. $PPID); only HOME is always set.

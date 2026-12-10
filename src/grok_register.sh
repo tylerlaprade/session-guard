@@ -1,25 +1,2 @@
 #!/bin/sh
-tool_pid="$PPID"
-# Headless runs (-p/--single/--prompt-file/--prompt-json) fire these hooks
-# too, but they print and exit — they never hold a terminal tab, so never
-# register them. Grok exposes no headless marker in the hook payload or env;
-# the process argv is the only signal. (A prompt whose text contains these
-# flags with surrounding spaces is misread as headless and merely goes
-# untracked.)
-# /bin/ps: a PATH `ps` wrapper must not run.
-cmd="$(/bin/ps -o command= -p "$tool_pid" 2>/dev/null)"
-case " $cmd " in
-  *" -p "*|*" --single "*|*" --single="*|*" --prompt-file "*|*" --prompt-file="*|*" --prompt-json "*|*" --prompt-json="*)
-    exit 0
-    ;;
-  *) ;;
-esac
-# Grok 1.0.13+ injects GROK_SESSION_ID and GROK_WORKSPACE_ROOT on every hook.
-# Pass them as flags so register does not depend on stdin JSON field names
-# (cwd vs workspaceRoot). Older Grok still works: missing flags fall back
-# to stdin.
-set -- @SESSION_GUARD@ register --tool grok --pid "$tool_pid"
-[ -n "$GROK_SESSION_ID" ] && set -- "$@" --session-id "$GROK_SESSION_ID"
-directory="${GROK_WORKSPACE_ROOT:-$CLAUDE_PROJECT_DIR}"
-[ -n "$directory" ] && set -- "$@" --directory "$directory"
-exec "$@"
+exec @SESSION_GUARD@ register --tool grok --pid "$PPID"
