@@ -14,6 +14,27 @@ use anyhow::Result;
 use std::path::PathBuf;
 
 pub fn discover_sessions(processes: &[ProcInfo]) -> Result<Vec<SessionRecord>> {
+    let mut records = discover_argv_sessions(processes)?;
+    for tool in Tool::all() {
+        let Some(discover) = tool.spec().discover_process else {
+            continue;
+        };
+        let home = paths::tool_home(tool)?;
+        for process in processes {
+            let Some(record) = discover(process) else {
+                continue;
+            };
+            if !is_unused_spare(tool, &record.session_id)
+                && !register::is_internal_directory(&record.directory, &home)
+            {
+                records.push(record);
+            }
+        }
+    }
+    Ok(records)
+}
+
+pub(crate) fn discover_argv_sessions(processes: &[ProcInfo]) -> Result<Vec<SessionRecord>> {
     let mut records = Vec::new();
 
     for tool in Tool::all() {

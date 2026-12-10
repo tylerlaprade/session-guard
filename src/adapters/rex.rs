@@ -227,7 +227,28 @@ struct BlockProcesses {
 
 #[derive(Deserialize)]
 struct ForegroundProcess {
+    pid: Option<i32>,
     argv0: Option<String>,
+}
+
+pub(crate) fn has_foreground(tab: &TerminalTab, pid: i32) -> bool {
+    if tab.terminal != TerminalKind::Rex {
+        return false;
+    }
+    let Ok(rex) = executable() else {
+        return false;
+    };
+    let mut command = rex_command(&rex);
+    command.args(["block", "call", "-b", &tab.id, "process"]);
+    run_capture_timeout(&mut command, "checking Rex's foreground", COMMAND_TIMEOUT)
+        .is_ok_and(|reply| foreground_matches(&reply, pid).unwrap_or(false))
+}
+
+fn foreground_matches(reply: &str, pid: i32) -> Result<bool> {
+    let processes: BlockProcesses = serde_json::from_str(reply)?;
+    Ok(processes
+        .foreground
+        .is_some_and(|foreground| foreground.pid == Some(pid)))
 }
 
 /// Rex starts each terminal's shell through `login`, which marks it a login
@@ -749,6 +770,20 @@ esac
             id: id.to_string(),
             holder: holder.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn a_block_cookie_cannot_replace_the_actual_foreground_pid() {
+        assert!(foreground_matches(r#"{"foreground":{"pid":42,"argv0":"codex"}}"#, 42).unwrap());
+        for reply in [
+            r#"{"foreground":{"pid":43,"argv0":"codex"}}"#,
+            r#"{"child":{"pid":42},"foreground":{"pid":43,"argv0":"-zsh"}}"#,
+            r#"{"foreground":null}"#,
+            "{}",
+        ] {
+            assert!(!foreground_matches(reply, 42).unwrap());
+        }
+        assert!(foreground_matches("unreadable", 42).is_err());
     }
 
     #[test]

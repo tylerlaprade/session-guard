@@ -132,6 +132,10 @@ fn control_stream(tool: Tool) -> Option<UnixStream> {
 }
 
 pub(crate) fn client(thread: &ServedThread) -> Result<Option<i32>> {
+    Ok(client_details(thread)?.map(|(pid, _)| pid))
+}
+
+fn client_details(thread: &ServedThread) -> Result<Option<(i32, Value)>> {
     let Some(mut connection) =
         Connection::open(thread.tool).filter(|connection| connection.server == thread.server)
     else {
@@ -169,8 +173,106 @@ pub(crate) fn client(thread: &ServedThread) -> Result<Option<i32>> {
     };
     Ok(
         process::loopback_listener(port, &process::pids_named(thread.tool.spec().binary))
-            .filter(|&pid| is_terminal(pid)),
+            .filter(|&pid| is_terminal(pid))
+            .map(|pid| (pid, read)),
     )
+}
+
+fn resumed_id(arguments: &[String]) -> Option<&str> {
+    let [binary, command, session_id] = arguments else {
+        return None;
+    };
+    if Path::new(binary).file_name()? != "codex" || command != "resume" {
+        return None;
+    }
+    (session_id.len() == 36
+        && session_id.chars().enumerate().all(|(index, value)| {
+            if [8, 13, 18, 23].contains(&index) {
+                value == '-'
+            } else {
+                value.is_ascii_hexdigit()
+            }
+        }))
+    .then_some(session_id)
+}
+
+fn resumed_paths(
+    read: &Value,
+    session_id: &str,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    if read.pointer("/thread/id")?.as_str()? != session_id {
+        return None;
+    }
+    let directory = std::path::PathBuf::from(read.pointer("/thread/cwd")?.as_str()?);
+    let transcript = std::path::PathBuf::from(read.pointer("/thread/path")?.as_str()?);
+    (directory.is_absolute() && transcript.is_absolute()).then_some((directory, transcript))
+}
+
+pub(crate) fn resumed_session(
+    candidate: &process::ProcInfo,
+) -> Option<crate::sessions::SessionRecord> {
+    if !candidate.command.contains("codex") || !candidate.command.contains("resume") {
+        return None;
+    }
+    let arguments = process::process_arguments(candidate.pid)?;
+    let session_id = resumed_id(&arguments)?;
+    let started = process::process_start_identity(candidate.pid).ok()?;
+    let tool = Tool::from_id("codex")?;
+    let server = serving(tool)?;
+    let server_started = process::process_start_identity(server).ok()?;
+    let (client, read) = client_details(&ServedThread {
+        tool,
+        server,
+        session_id,
+    })
+    .ok()??;
+    if client != candidate.pid {
+        return None;
+    }
+    let (directory, transcript) = resumed_paths(&read, session_id)?;
+    let crate::harness::Discovery::Jsonl {
+        session_id_from_path,
+        ..
+    } = &tool.spec().discovery
+    else {
+        return None;
+    };
+    if !crate::transcripts::holds_transcript(tool, &transcript)
+        || !transcript.is_file()
+        || session_id_from_path(&transcript).as_deref() != Some(session_id)
+        || process::process_directory(client).as_ref() != Some(&directory)
+    {
+        return None;
+    }
+    let shell = process::parent_pid(client)?;
+    let shell_started = process::process_start_identity(shell).ok()?;
+    if !process::process_arguments(shell)?.first()?.starts_with('-') {
+        return None;
+    }
+    let tab = crate::adapters::terminal_tab(client)?;
+    if !crate::adapters::rex::has_foreground(&tab, client) {
+        return None;
+    }
+    let mut record = crate::sessions::SessionRecord::new(
+        tool,
+        session_id.to_string(),
+        Some(client),
+        Some(shell),
+        directory,
+        Some(transcript),
+        None,
+        Some("scan".to_string()),
+    );
+    record.server_pid = Some(server);
+    record.server_pid_started_at = Some(server_started.clone());
+    record.terminal_tab = Some(tab);
+    (record.pid_started_at.as_ref() == Some(&started)
+        && record.shell_pid_started_at.as_ref() == Some(&shell_started)
+        && process::parent_pid(client) == Some(shell)
+        && process::process_start_identity(client).ok().as_ref() == Some(&started)
+        && process::process_start_identity(server).ok().as_ref() == Some(&server_started)
+        && serving(tool) == Some(server))
+    .then_some(record)
 }
 
 fn accepts_direct_input(read: &Value) -> Result<bool> {
@@ -410,5 +512,94 @@ mod tests {
         ] {
             assert_eq!(task_tools_port(&statuses), None, "{statuses}");
         }
+    }
+}
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    fn arguments(values: &[&str]) -> Vec<String> {
+        values.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn recovery_discovery_requires_the_explicit_native_idle_resume_shape() {
+        let id = "01234567-89ab-4cde-8fab-0123456789ab";
+        assert_eq!(resumed_id(&arguments(&["codex", "resume", id])), Some(id));
+        for values in [
+            vec!["codex", "exec", "resume", id],
+            vec!["codex", "resume", "--last"],
+            vec!["codex", "resume", "a title"],
+            vec!["codex", "resume", id, "a prompt"],
+            vec!["codex", "--unknown", "resume", id],
+            vec!["codex", "--model", "resume", id],
+            vec!["other", "resume", id],
+            vec!["codex", "resume", "01234567-89ab-4cde-8fab-0123456789ag"],
+        ] {
+            assert_eq!(resumed_id(&arguments(&values)), None, "{values:?}");
+        }
+    }
+
+    #[test]
+    fn resumed_metadata_requires_the_exact_native_id_and_local_paths() {
+        let native = json!({"thread":{"id":"own","cwd":"/current/workspace","path":"/native/rollout.jsonl"}});
+        assert_eq!(
+            resumed_paths(&native, "own"),
+            Some(("/current/workspace".into(), "/native/rollout.jsonl".into()))
+        );
+        assert_eq!(resumed_paths(&native, "other"), None);
+        for native in [
+            json!({"thread":{"id":"own","cwd":"relative","path":"/native/rollout.jsonl"}}),
+            json!({"thread":{"id":"own","cwd":"/workspace","path":"relative"}}),
+            json!({"thread":{"id":"own","cwd":"/workspace","path":null}}),
+            json!({"thread":{"id":"own","path":"/native/rollout.jsonl"}}),
+        ] {
+            assert_eq!(resumed_paths(&native, "own"), None);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an idle throwaway Codex resume in an original Rex login shell"]
+    fn native_idle_resume_discovery() {
+        let pid = std::env::var("SESSION_GUARD_PROBE_PID")
+            .unwrap()
+            .parse::<i32>()
+            .unwrap();
+        let id = std::env::var("SESSION_GUARD_PROBE_SESSION").unwrap();
+        let candidate = process::ProcInfo {
+            pid,
+            ppid: process::parent_pid(pid).unwrap(),
+            command: process::process_arguments(pid).unwrap().join(" "),
+        };
+        let record =
+            resumed_session(&candidate).expect("native idle resume was not independently verified");
+        assert_eq!(record.session_id, id);
+        assert_eq!(record.pid, Some(pid));
+        println!("{}", serde_json::to_string(&record).unwrap());
+        let mut measurements = Vec::new();
+        for pair in 0..12 {
+            for native in if pair % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            } {
+                let start = std::time::Instant::now();
+                let processes = process::list_processes().unwrap();
+                let discovered = if native {
+                    crate::scan::discover_sessions(&processes).unwrap()
+                } else {
+                    crate::scan::discover_argv_sessions(&processes).unwrap()
+                };
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(
+                    discovered.iter().any(|record| record.session_id == id),
+                    native
+                );
+                measurements.push(json!({"pair":pair,"native":native,"milliseconds":elapsed}));
+            }
+        }
+        println!(
+            "{}",
+            json!({"interleavedProcessListAndDiscovery":measurements})
+        );
     }
 }

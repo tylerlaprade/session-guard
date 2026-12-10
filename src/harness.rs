@@ -323,6 +323,8 @@ pub struct Harness {
     pub integration: Integration,
     /// Recovers a live session id from a process that never fired a hook.
     pub session_id_from_process: Option<fn(&ProcInfo) -> Option<String>>,
+    /// Resolves native process ownership when argv alone cannot identify a recoverable frontend.
+    pub discover_process: Option<fn(&ProcInfo) -> Option<crate::sessions::SessionRecord>>,
     pub is_unused_spare: Option<fn(&Path, &str) -> bool>,
     /// Environment variable a live session exports carrying its own id.
     pub session_id_env: Option<&'static str>,
@@ -377,6 +379,7 @@ pub static HARNESSES: &[Harness] = &[
         thread_server: None,
         identifies_process: Some(crate::scan::is_claude_session_process),
         session_id_from_process: Some(crate::scan::claude_session_id_from_process),
+        discover_process: None,
         is_unused_spare: Some(crate::scan::claude_is_unused_spare),
         install_note: None,
         background: Some(Background {
@@ -433,6 +436,7 @@ pub static HARNESSES: &[Harness] = &[
         }),
         identifies_process: None,
         session_id_from_process: None,
+        discover_process: Some(crate::codex_server::resumed_session),
         is_unused_spare: None,
         install_note: Some(
             "Codex asks once to trust new or changed hooks on the next interactive launch; they do not run until approved.",
@@ -476,6 +480,7 @@ pub static HARNESSES: &[Harness] = &[
         thread_server: None,
         identifies_process: None,
         session_id_from_process: None,
+        discover_process: None,
         is_unused_spare: None,
         install_note: None,
         background: None,
@@ -513,6 +518,7 @@ pub static HARNESSES: &[Harness] = &[
         thread_server: None,
         identifies_process: None,
         session_id_from_process: None,
+        discover_process: None,
         is_unused_spare: None,
         install_note: None,
         background: None,
@@ -558,6 +564,7 @@ pub static HARNESSES: &[Harness] = &[
         thread_server: None,
         identifies_process: Some(muse_process),
         session_id_from_process: None,
+        discover_process: None,
         is_unused_spare: None,
         install_note: Some("Muse Code reloads its hooks when a session starts or resumes."),
         background: None,
@@ -609,6 +616,7 @@ pub static HARNESSES: &[Harness] = &[
         thread_server: None,
         identifies_process: Some(antigravity_process),
         session_id_from_process: None,
+        discover_process: None,
         is_unused_spare: None,
         install_note: None,
         background: None,
@@ -803,6 +811,7 @@ pub static EDITOR: Harness = Harness {
     thread_server: None,
     identifies_process: Some(crate::scan::is_editor_process),
     session_id_from_process: None,
+    discover_process: None,
     is_unused_spare: None,
     install_note: None,
     background: None,

@@ -508,10 +508,11 @@ pub fn reconcile_from_scan() -> Result<usize> {
     let _ = sessions::repair_if_corrupt(&path)?;
     let processes = process::list_processes().unwrap_or_default();
     let mut scanned = scan::discover_sessions(&processes).unwrap_or_default();
-    if let Ok(snapshot) = ProcessSnapshot::capture() {
+    let snapshot = ProcessSnapshot::capture().ok();
+    if let Some(snapshot) = snapshot.as_ref() {
         let tracked: HashSet<i32> = sessions::read_sessions(&path)?
             .iter()
-            .filter(|session| session_tool_is_alive(session, &snapshot))
+            .filter(|session| session_tool_is_alive(session, snapshot))
             .filter_map(|session| session.pid)
             .collect();
         scanned.extend(scan::discover_editors(&processes, &tracked));
@@ -520,6 +521,16 @@ pub fn reconcile_from_scan() -> Result<usize> {
     sessions::with_sessions_mut(&path, |sessions| {
         let mut added = 0;
         for scanned_session in scanned {
+            if scanned_session.tool.spec().discover_process.is_some() {
+                let Some(snapshot) = snapshot.as_ref() else {
+                    continue;
+                };
+                if !session_is_alive(&scanned_session, snapshot)
+                    || !can_adopt_scanned(&scanned_session, sessions, snapshot)
+                {
+                    continue;
+                }
+            }
             if let Some(existing) = sessions
                 .iter_mut()
                 .find(|session| session.session_id == scanned_session.session_id)
@@ -528,6 +539,20 @@ pub fn reconcile_from_scan() -> Result<usize> {
                 existing
                     .pid_started_at
                     .clone_from(&scanned_session.pid_started_at);
+                if scanned_session.tool.spec().discover_process.is_some() {
+                    existing.shell_pid = scanned_session.shell_pid;
+                    existing
+                        .shell_pid_started_at
+                        .clone_from(&scanned_session.shell_pid_started_at);
+                    existing.server_pid = scanned_session.server_pid;
+                    existing
+                        .server_pid_started_at
+                        .clone_from(&scanned_session.server_pid_started_at);
+                    existing.terminal_tab = scanned_session.terminal_tab;
+                    existing.directory = scanned_session.directory;
+                    existing.transcript_path = scanned_session.transcript_path;
+                    existing.source = scanned_session.source;
+                }
                 existing.mark_active();
             } else {
                 sessions.push(scanned_session);
@@ -535,6 +560,26 @@ pub fn reconcile_from_scan() -> Result<usize> {
             }
         }
         Ok(added)
+    })
+}
+
+fn can_adopt_scanned(
+    candidate: &SessionRecord,
+    sessions: &[SessionRecord],
+    processes: &ProcessSnapshot,
+) -> bool {
+    !sessions.iter().any(|known| {
+        if known.session_id == candidate.session_id {
+            known.tool != candidate.tool
+                || known.state == SessionState::Ending
+                || (session_is_alive(known, processes)
+                    && (known.pid != candidate.pid
+                        || known.pid_started_at != candidate.pid_started_at))
+        } else {
+            matches!(known.state, SessionState::Active | SessionState::Ending)
+                && known.pid == candidate.pid
+                && known.pid_started_at == candidate.pid_started_at
+        }
     })
 }
 
@@ -1519,7 +1564,7 @@ fn wait_for_restore_owner(
                 .ok()
                 .and_then(|listed| running(session, found, &listed))
         {
-            return adopt(path, session_id, tool);
+            return adopt(path, session_id, session.tool, tool);
         }
         if Instant::now() >= deadline {
             anyhow::bail!("restored tab did not register a live owner for {session_id}");
@@ -1593,15 +1638,26 @@ fn own(record: &mut SessionRecord, tool: i32) {
     record.source = Some("restore".to_string());
 }
 
-fn adopt(path: &std::path::Path, session_id: &str, tool: i32) -> Result<()> {
+fn adopt(path: &std::path::Path, session_id: &str, expected_tool: Tool, tool: i32) -> Result<()> {
+    let started = process::process_start_identity(tool)?;
+    let processes = ProcessSnapshot::capture()?;
     sessions::with_sessions_mut(path, |sessions| {
-        own(
-            sessions
-                .iter_mut()
-                .find(|record| record.session_id == session_id)
-                .context("restore record no longer exists")?,
-            tool,
-        );
+        let index = sessions
+            .iter()
+            .position(|record| record.session_id == session_id)
+            .context("restore record no longer exists")?;
+        if sessions[index].tool != expected_tool {
+            anyhow::bail!("restore record belongs to a different harness for {session_id}");
+        }
+        let mut candidate = sessions[index].clone();
+        own(&mut candidate, tool);
+        if candidate.pid_started_at.as_ref() != Some(&started)
+            || !session_is_alive(&candidate, &processes)
+            || !can_adopt_scanned(&candidate, sessions, &processes)
+        {
+            anyhow::bail!("restore owner changed before adoption for {session_id}");
+        }
+        sessions[index] = candidate;
         Ok(())
     })?;
     log_line(&format!(
@@ -3052,6 +3108,117 @@ mod tests {
         }
         namesake.kill().unwrap();
         namesake.wait().unwrap();
+    }
+
+    #[test]
+    fn native_discovery_never_reassigns_a_live_or_ending_owner() {
+        let processes = ProcessSnapshot::capture().unwrap();
+        let pid = i32::try_from(std::process::id()).unwrap();
+        let mut candidate = sample(crate::tool("codex"), "own");
+        candidate.pid = Some(pid);
+        candidate.pid_started_at = process::process_start_identity(pid).ok();
+        let mut known = candidate.clone();
+        assert!(can_adopt_scanned(&candidate, &[known.clone()], &processes));
+        known.state = SessionState::Ending;
+        assert!(!can_adopt_scanned(&candidate, &[known.clone()], &processes));
+        known.state = SessionState::Active;
+        known.session_id = "another-selected-session".into();
+        assert!(!can_adopt_scanned(&candidate, &[known.clone()], &processes));
+        known.state = SessionState::Ending;
+        assert!(!can_adopt_scanned(&candidate, &[known.clone()], &processes));
+        known.session_id = candidate.session_id.clone();
+        known.state = SessionState::Active;
+        candidate.pid = Some(i32::MAX);
+        candidate.pid_started_at = Some("a different owner".into());
+        assert!(!can_adopt_scanned(&candidate, &[known.clone()], &processes));
+        known.mark_recoverable();
+        known.pid = Some(i32::MAX - 1);
+        assert!(can_adopt_scanned(&candidate, &[known], &processes));
+    }
+
+    #[test]
+    fn restore_adoption_keeps_a_newer_live_owner_and_an_intentional_end() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("sessions.json");
+        let mut known = sample(crate::tool("codex"), "own");
+        known.pid = Some(i32::try_from(std::process::id()).unwrap());
+        known.pid_started_at = process::process_start_identity(known.pid.unwrap()).ok();
+        sessions::register(&path, known.clone()).unwrap();
+        let mut incoming = std::process::Command::new("/bin/sleep")
+            .arg("29")
+            .spawn()
+            .unwrap();
+        assert!(
+            adopt(
+                &path,
+                "own",
+                known.tool,
+                i32::try_from(incoming.id()).unwrap()
+            )
+            .is_err()
+        );
+        let unchanged = sessions::read_sessions(&path).unwrap().remove(0);
+        assert_eq!(unchanged.pid, known.pid);
+        assert_eq!(unchanged.pid_started_at, known.pid_started_at);
+        known.state = SessionState::Ending;
+        sessions::register(&path, known.clone()).unwrap();
+        assert!(adopt(&path, "own", known.tool, known.pid.unwrap()).is_err());
+        assert_eq!(
+            sessions::read_sessions(&path).unwrap()[0].state,
+            SessionState::Ending
+        );
+        incoming.kill().unwrap();
+        incoming.wait().unwrap();
+    }
+
+    #[test]
+    fn native_discovery_refuses_cross_harness_session_and_process_collisions() {
+        let processes = ProcessSnapshot::capture().unwrap();
+        let pid = i32::try_from(std::process::id()).unwrap();
+        let mut candidate = sample(crate::tool("codex"), "shared-raw-id");
+        candidate.pid = Some(pid);
+        candidate.pid_started_at = process::process_start_identity(pid).ok();
+        for tool in [
+            crate::tool("claude"),
+            crate::tool("grok"),
+            crate::tool("muse"),
+        ] {
+            let mut known = candidate.clone();
+            known.tool = tool;
+            for state in [
+                SessionState::Active,
+                SessionState::Ending,
+                SessionState::Recoverable,
+            ] {
+                known.state = state;
+                assert!(!can_adopt_scanned(&candidate, &[known.clone()], &processes));
+            }
+            known.session_id = "different-id".into();
+            for state in [SessionState::Active, SessionState::Ending] {
+                known.state = state;
+                assert!(!can_adopt_scanned(&candidate, &[known.clone()], &processes));
+            }
+        }
+    }
+
+    #[test]
+    fn a_restore_cannot_adopt_a_record_rebound_to_another_harness() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("sessions.json");
+        let mut foreign = sample(crate::tool("muse"), "same-id");
+        foreign.mark_recoverable();
+        sessions::register(&path, foreign).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            adopt(
+                &path,
+                "same-id",
+                crate::tool("codex"),
+                i32::try_from(std::process::id()).unwrap()
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]
