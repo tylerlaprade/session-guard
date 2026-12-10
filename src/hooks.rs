@@ -36,6 +36,13 @@ struct Binary {
     literal: String,
 }
 
+fn plain_path(path: &Path) -> bool {
+    path.to_str().is_some_and(|text| {
+        text.chars()
+            .all(|character| character.is_ascii_alphanumeric() || "._/+-".contains(character))
+    })
+}
+
 impl Binary {
     fn running() -> Result<Self> {
         let path = std::env::current_exe().context("failed to locate the session-guard binary")?;
@@ -46,15 +53,8 @@ impl Binary {
     /// harness expands, so a settings file shared between machines stays the
     /// same on each of them.
     fn at(path: &Path, home: &Path) -> Self {
-        let is_plain = |path: &Path| {
-            path.to_str().is_some_and(|text| {
-                text.chars().all(|character| {
-                    character.is_ascii_alphanumeric() || "._/+-".contains(character)
-                })
-            })
-        };
         let command = match path.strip_prefix(home) {
-            Ok(relative) if is_plain(home) && is_plain(relative) => {
+            Ok(relative) if plain_path(home) && plain_path(relative) => {
                 format!("${{HOME}}/{}", relative.display())
             }
             _ => shell_quote(&path.display().to_string()),
@@ -609,9 +609,30 @@ fn hook_templates() -> impl Iterator<Item = &'static str> {
 /// any binary, so a reinstall replaces it and an uninstall leaves nothing.
 fn is_own_hook(command: &str) -> bool {
     old_hook_commands().contains(&command)
+        || old_hook_commands().iter().any(|retired| {
+            is_rendering_of(command, &retired.replace("session-guard", SESSION_GUARD))
+        })
         || hook_templates()
             .chain([LAUNCHER_ERA_CLAUDE_REGISTER, LAUNCHER_ERA_CODEX_REGISTER])
             .any(|template| is_rendering_of(command, template))
+}
+
+fn binary_word(word: &str) -> bool {
+    if word == "session-guard" {
+        return true;
+    }
+    if let Some(relative) = word.strip_prefix("${HOME}/") {
+        return !relative.is_empty() && plain_path(Path::new(relative));
+    }
+    if Path::new(word).is_absolute() && plain_path(Path::new(word)) {
+        return true;
+    }
+    word.strip_prefix('\'')
+        .and_then(|quoted| quoted.strip_suffix('\''))
+        .is_some_and(|quoted| {
+            let path = quoted.replace("'\\''", "'");
+            Path::new(&path).is_absolute() && shell_quote(&path) == word
+        })
 }
 
 fn is_rendering_of(command: &str, template: &str) -> bool {
@@ -630,7 +651,9 @@ fn is_rendering_of(command: &str, template: &str) -> bool {
         from_binary.find(after_binary)
     };
     binary_length.is_some_and(|length| {
-        length > 0 && command == template.replace(SESSION_GUARD, &from_binary[..length])
+        length > 0
+            && binary_word(&from_binary[..length])
+            && command == template.replace(SESSION_GUARD, &from_binary[..length])
     })
 }
 
@@ -972,6 +995,110 @@ mod tests {
                 .filter(|hook| hook["command"].as_str().unwrap().contains(" register "))
                 .count();
             assert_eq!(registers, 1, "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_refresh_retires_rendered_old_hooks_even_beside_current_hooks() {
+        for (tool, file, retired, current) in [
+            (
+                "claude",
+                "settings.json",
+                OLD_CLAUDE_REGISTER_UNGATED,
+                CLAUDE_REGISTER,
+            ),
+            (
+                "claude",
+                "settings.json",
+                OLD_CLAUDE_REGISTER_PARENT,
+                CLAUDE_REGISTER,
+            ),
+            (
+                "codex",
+                "hooks.json",
+                OLD_CODEX_REGISTER_PARENT,
+                CODEX_REGISTER,
+            ),
+        ] {
+            for binary in [
+                test_binary(),
+                Binary::at(
+                    Path::new("/opt/Agent's tools/session-guard"),
+                    Path::new(TEST_HOME),
+                ),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join(file);
+                let retired = retired.replace("session-guard", &binary.command);
+                let current = test_binary().command(current);
+                let unrelated = "echo 'session-guard register --tool codex'";
+                fs::write(
+                    &path,
+                    json!({
+                        "model": "user-choice",
+                        "hooks": {"SessionStart": [{
+                            "matcher": "startup|resume",
+                            "hooks": [
+                                {"type": "command", "command": retired},
+                                {"type": "command", "command": current},
+                                {"type": "command", "command": unrelated}
+                            ]
+                        }]}
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+
+                assert!(
+                    install_at(crate::tool(tool), &path).unwrap().changed,
+                    "{tool}"
+                );
+                let root = read_json_config(&path).unwrap();
+                let start = root["hooks"]["SessionStart"].as_array().unwrap();
+                assert!(!json_event_has_command(start, &retired));
+                assert!(json_event_has_command(start, &current));
+                assert!(json_event_has_command(start, unrelated));
+                assert_eq!(root["model"], "user-choice");
+                assert_eq!(
+                    start
+                        .iter()
+                        .flat_map(|group| group["hooks"].as_array().unwrap())
+                        .filter(|hook| hook["command"] == current)
+                        .count(),
+                    1
+                );
+                assert!(!install_at(crate::tool(tool), &path).unwrap().changed);
+            }
+        }
+    }
+
+    #[test]
+    fn retired_template_arguments_are_not_treated_as_an_installed_binary() {
+        for template in [
+            OLD_CLAUDE_REGISTER_PARENT.replace("session-guard", SESSION_GUARD),
+            OLD_CODEX_REGISTER_PARENT.replace("session-guard", SESSION_GUARD),
+            CODEX_REGISTER.to_owned(),
+        ] {
+            for word in [
+                "echo session-guard",
+                "/opt/guard; echo",
+                "'relative path/guard'",
+            ] {
+                assert!(
+                    !is_own_hook(&template.replace(SESSION_GUARD, word)),
+                    "{word}"
+                );
+            }
+            for word in [
+                "${HOME}/.cargo/bin/session-guard",
+                "/opt/bin/session-guard",
+                "'/opt/Native tools/session-guard'",
+            ] {
+                assert!(
+                    is_own_hook(&template.replace(SESSION_GUARD, word)),
+                    "{word}"
+                );
+            }
         }
     }
 
