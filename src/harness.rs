@@ -89,8 +89,8 @@ pub struct HookEvent {
 
 use HookAction::{Deregister, Register};
 
-/// `SessionStart` registers, `Stop` re-registers so a session that lost its
-/// entry mid-life stays restorable, and `SessionEnd` clears it on a clean exit.
+/// `SessionStart` registers, `Stop` refreshes the active owner, and
+/// `SessionEnd` ends its record for the daemon to settle.
 pub const STANDARD_HOOKS: &[HookEvent] = &[
     HookEvent {
         event: "SessionStart",

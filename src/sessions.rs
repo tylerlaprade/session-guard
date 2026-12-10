@@ -395,8 +395,35 @@ fn write_store(path: &Path, sessions: &[SessionRecord]) -> Result<()> {
     result
 }
 
-pub fn register(path: &Path, mut record: SessionRecord) -> Result<()> {
+#[cfg(test)]
+pub fn register(path: &Path, record: SessionRecord) -> Result<()> {
+    register_event(path, record, None)
+}
+
+pub(crate) fn register_event(
+    path: &Path,
+    mut record: SessionRecord,
+    hook_event: Option<&str>,
+) -> Result<()> {
     with_sessions_mut(path, |sessions| {
+        // Grok emits Stop after SessionEnd during a normal quit.
+        if matches!(hook_event, Some("Stop" | "stop")) {
+            let Some(previous) = sessions
+                .iter()
+                .find(|previous| previous.session_id == record.session_id)
+            else {
+                return Ok(());
+            };
+            if previous.tool != record.tool
+                || previous.pid.is_none()
+                || previous.pid != record.pid
+                || previous.pid_started_at.as_deref().is_none_or(str::is_empty)
+                || previous.pid_started_at != record.pid_started_at
+                || previous.state != SessionState::Active
+            {
+                return Ok(());
+            }
+        }
         if let Some(previous) = sessions.iter().find(|previous| {
             previous.session_id == record.session_id
                 && previous.pid == record.pid
@@ -563,6 +590,157 @@ pub fn deregister(path: &Path, session_id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_stop_never_reactivates_an_ended_or_recovering_owner() {
+        for tool in crate::Tool::all() {
+            for event in ["Stop", "stop"] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("sessions.json");
+                let mut record = SessionRecord::new(
+                    tool,
+                    "session".into(),
+                    Some(123),
+                    Some(456),
+                    PathBuf::from("/work"),
+                    None,
+                    None,
+                    None,
+                );
+                record.pid_started_at = Some("old-birth".into());
+                for state in [SessionState::Ending, SessionState::Recoverable] {
+                    let mut previous = record.clone();
+                    previous.mark_ending();
+                    if state == SessionState::Recoverable {
+                        previous.crashed_by = Some(9);
+                        previous.mark_recoverable();
+                    }
+                    register(&path, previous.clone()).unwrap();
+                    register_event(&path, record.clone(), Some(event)).unwrap();
+                    assert_eq!(read_sessions(&path).unwrap(), [previous]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_stop_cannot_replace_a_new_owner_or_unknown_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let mut old = SessionRecord::new(
+            crate::tool("grok"),
+            "session".into(),
+            Some(123),
+            Some(456),
+            PathBuf::from("/work"),
+            None,
+            None,
+            None,
+        );
+        old.pid_started_at = Some("old-birth".into());
+        let mut replacement = old.clone();
+        replacement.pid = Some(124);
+        replacement.pid_started_at = Some("new-birth".into());
+        register_event(&path, replacement.clone(), Some("SessionStart")).unwrap();
+        register_event(&path, old.clone(), Some("Stop")).unwrap();
+        assert_eq!(read_sessions(&path).unwrap(), [replacement]);
+        old.pid_started_at = None;
+        register(&path, old.clone()).unwrap();
+        let mut unknown = old.clone();
+        unknown.transcript_path = Some(PathBuf::from("/work/late.jsonl"));
+        register_event(&path, unknown, Some("Stop")).unwrap();
+        assert_eq!(read_sessions(&path).unwrap(), [old.clone()]);
+        let mut foreign = old.clone();
+        foreign.tool = crate::tool("claude");
+        foreign.pid_started_at = Some("other-tool-birth".into());
+        register(&path, foreign.clone()).unwrap();
+        register_event(&path, old, Some("Stop")).unwrap();
+        assert_eq!(read_sessions(&path).unwrap(), [foreign]);
+    }
+
+    #[test]
+    fn a_real_start_or_operator_registration_can_reopen_an_ended_session() {
+        for event in [None, Some("SessionStart")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sessions.json");
+            let mut ended = SessionRecord::new(
+                crate::tool("grok"),
+                "session".into(),
+                Some(123),
+                Some(456),
+                PathBuf::from("/work"),
+                None,
+                None,
+                None,
+            );
+            ended.pid_started_at = Some("old-birth".into());
+            ended.mark_ending();
+            register(&path, ended.clone()).unwrap();
+            let mut resumed = ended;
+            resumed.pid = Some(124);
+            resumed.pid_started_at = Some("new-birth".into());
+            resumed.mark_active();
+            register_event(&path, resumed.clone(), event).unwrap();
+            assert_eq!(read_sessions(&path).unwrap(), [resumed]);
+        }
+    }
+
+    #[test]
+    fn stop_only_refreshes_an_active_owner_while_start_admits_a_missing_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let mut record = SessionRecord::new(
+            crate::tool("grok"),
+            "session".into(),
+            Some(123),
+            Some(456),
+            PathBuf::from("/work"),
+            None,
+            None,
+            None,
+        );
+        record.pid_started_at = Some("birth".into());
+        record.shell_pid_started_at = Some("shell-birth".into());
+        register_event(&path, record.clone(), Some("Stop")).unwrap();
+        assert_eq!(read_sessions(&path).unwrap(), []);
+        register_event(&path, record.clone(), Some("SessionStart")).unwrap();
+        record.transcript_path = Some(PathBuf::from("/work/updates.jsonl"));
+        register_event(&path, record.clone(), Some("Stop")).unwrap();
+        assert_eq!(read_sessions(&path).unwrap(), [record]);
+    }
+
+    #[test]
+    fn late_stop_cannot_recreate_a_retired_session_or_an_unknown_missing_owner() {
+        for tool in crate::Tool::all() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sessions.json");
+            let last = dir.path().join("last-sessions.json");
+            let mut record = SessionRecord::new(
+                tool,
+                "ended".into(),
+                Some(123),
+                Some(456),
+                PathBuf::from("/work"),
+                None,
+                None,
+                None,
+            );
+            record.pid_started_at = Some("birth".into());
+            record.shell_pid_started_at = Some("shell-birth".into());
+            register_event(&path, record.clone(), Some("SessionStart")).unwrap();
+            crate::commands::deregister::end_owned_record(&path, &last, &record, true).unwrap();
+            register_event(&path, record.clone(), Some("Stop")).unwrap();
+            assert_eq!(read_sessions(&path).unwrap(), []);
+            let mut unknown = record.clone();
+            unknown.session_id = "unknown".into();
+            unknown.shell_pid_started_at = None;
+            register_event(&path, unknown, Some("Stop")).unwrap();
+            assert_eq!(read_sessions(&path).unwrap(), []);
+            register_event(&path, record.clone(), Some("SessionStart")).unwrap();
+            register_event(&path, record.clone(), Some("Stop")).unwrap();
+            assert_eq!(read_sessions(&path).unwrap(), [record]);
+        }
+    }
 
     #[test]
     fn fields_from_a_newer_build_survive_an_older_build_rewriting_the_store() {

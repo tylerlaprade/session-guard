@@ -3116,6 +3116,52 @@ mod tests {
     }
 
     #[test]
+    fn clean_end_and_late_stop_settle_without_returning_the_session() {
+        for stop_after_end in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sessions.json");
+            let last = dir.path().join("last-sessions.json");
+            let mut record = sample(crate::tool("grok"), "native-idle-probe");
+            record.pid = Some(i32::MAX);
+            record.pid_started_at = Some("old-birth".into());
+            record.shell_pid = Some(i32::try_from(std::process::id()).unwrap());
+            record.shell_pid_started_at =
+                process::process_start_identity(record.shell_pid.unwrap()).ok();
+            sessions::register_event(&path, record.clone(), Some("SessionStart")).unwrap();
+            if !stop_after_end {
+                sessions::register_event(&path, record.clone(), Some("Stop")).unwrap();
+            }
+            crate::commands::deregister::end_from_hook(&path, &last, &record).unwrap();
+            let ending = sessions::read_sessions(&path).unwrap()[0].clone();
+            assert_eq!(ending.state, SessionState::Ending);
+            if stop_after_end {
+                sessions::register_event(&path, record.clone(), Some("Stop")).unwrap();
+                assert_eq!(sessions::read_sessions(&path).unwrap(), [ending]);
+            }
+            sessions::with_sessions_mut(&path, |records| {
+                records[0].ending_at = Some(
+                    chrono::Utc::now() - chrono::Duration::seconds(SESSION_END_GRACE_SECS + 1),
+                );
+                Ok(())
+            })
+            .unwrap();
+            let result = settle_endings_at(&path, &last, |_| Ok(false)).unwrap();
+            assert_eq!(result.retired, 1);
+            assert_eq!(result.marked_recoverable, 0);
+            assert_eq!(sessions::read_sessions(&path).unwrap(), []);
+            let ended = last_sessions::find(
+                &last,
+                record.tool,
+                record.shell_pid.unwrap(),
+                record.shell_pid_started_at.as_deref().unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(ended.session_id, record.session_id);
+        }
+    }
+
+    #[test]
     fn an_editor_resumes_by_replaying_its_exact_command() {
         let mut session = sample(Tool::editor(), "hx-1-2");
         session.command = Some(vec!["hx".into(), "my notes.txt".into(), "it's.md".into()]);
