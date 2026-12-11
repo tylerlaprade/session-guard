@@ -329,7 +329,7 @@ pub fn read_sessions(path: &Path) -> Result<Vec<SessionRecord>> {
     let lock = store_lock(path)?;
     lock.lock_shared()
         .with_context(|| format!("failed to lock {}", path.display()))?;
-    read_from_file(&mut File::open(path)?)
+    lock.run(|| read_from_file(&mut File::open(path)?))
 }
 
 pub fn with_sessions_mut<T>(
@@ -340,18 +340,73 @@ pub fn with_sessions_mut<T>(
     let lock = store_lock(path)?;
     lock.lock_exclusive()
         .with_context(|| format!("failed to lock {}", path.display()))?;
-    let mut sessions = read_from_file(&mut File::open(path)?)?;
-    let original = serde_json::to_vec(&sessions)?;
-    let result = update(&mut sessions);
+    lock.run(|| {
+        let mut sessions = read_from_file(&mut File::open(path)?)?;
+        let original = serde_json::to_vec(&sessions)?;
+        let result = update(&mut sessions);
 
-    if result.is_ok() && serde_json::to_vec(&sessions)? != original {
-        write_store(path, &sessions)?;
-    }
+        if result.is_ok() && serde_json::to_vec(&sessions)? != original {
+            write_store(path, &sessions)?;
+        }
 
-    result
+        result
+    })
 }
 
-fn store_lock(path: &Path) -> Result<File> {
+struct StoreLock {
+    file: File,
+    owner_pid: u32,
+    release_attempted: bool,
+}
+
+impl StoreLock {
+    fn release(&mut self) -> std::io::Result<()> {
+        if std::mem::replace(&mut self.release_attempted, true) {
+            return Ok(());
+        }
+        // flock duplicates share their state, but a child does not own its parent's critical section.
+        if std::process::id() != self.owner_pid {
+            return Ok(());
+        }
+        fs2::FileExt::unlock(&self.file)
+    }
+
+    fn run<T>(mut self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        let result = operation();
+        finish_store_operation(result, self.release())
+    }
+}
+
+fn finish_store_operation<T>(result: Result<T>, unlock: std::io::Result<()>) -> Result<T> {
+    match (result, unlock) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error).context("failed to release session registry lock"),
+        (Err(error), Err(unlock)) => {
+            Err(error).context(format!("failed to release session registry lock: {unlock}"))
+        }
+    }
+}
+
+impl std::ops::Deref for StoreLock {
+    type Target = File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.file
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.release() {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "failed to release session registry lock: {error}"
+            );
+        }
+    }
+}
+
+fn store_lock(path: &Path) -> Result<StoreLock> {
     OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -359,6 +414,11 @@ fn store_lock(path: &Path) -> Result<File> {
         .write(true)
         .mode(0o600)
         .open(path.with_extension("lock"))
+        .map(|file| StoreLock {
+            file,
+            owner_pid: std::process::id(),
+            release_attempted: false,
+        })
         .context("failed to open session registry lock")
 }
 
@@ -562,36 +622,38 @@ pub fn repair_if_corrupt(path: &Path) -> Result<Option<PathBuf>> {
     let lock = store_lock(path)?;
     lock.lock_exclusive()
         .with_context(|| format!("failed to lock {}", path.display()))?;
-    let contents =
-        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    lock.run(|| {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
 
-    if contents.trim().is_empty() {
-        return Ok(None);
-    }
-    match serde_json::from_str::<Vec<SessionRecord>>(&contents) {
-        Ok(_) => return Ok(None),
-        Err(error) => match error.classify() {
-            serde_json::error::Category::Data | serde_json::error::Category::Io => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "session registry is unsupported; preserved {}",
-                        path.display()
-                    )
-                });
-            }
-            serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {}
-        },
-    }
+        if contents.trim().is_empty() {
+            return Ok(None);
+        }
+        match serde_json::from_str::<Vec<SessionRecord>>(&contents) {
+            Ok(_) => return Ok(None),
+            Err(error) => match error.classify() {
+                serde_json::error::Category::Data | serde_json::error::Category::Io => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "session registry is unsupported; preserved {}",
+                            path.display()
+                        )
+                    });
+                }
+                serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {}
+            },
+        }
 
-    let backup = path.with_extension(format!("json.corrupt-{}", Utc::now().timestamp()));
-    fs::rename(path, &backup).with_context(|| {
-        format!(
-            "failed to preserve corrupt session file as {}",
-            backup.display()
-        )
-    })?;
-    write_store(path, &[])?;
-    Ok(Some(backup))
+        let backup = path.with_extension(format!("json.corrupt-{}", Utc::now().timestamp()));
+        fs::rename(path, &backup).with_context(|| {
+            format!(
+                "failed to preserve corrupt session file as {}",
+                backup.display()
+            )
+        })?;
+        write_store(path, &[])?;
+        Ok(Some(backup))
+    })
 }
 
 pub fn deregister(path: &Path, session_id: &str) -> Result<()> {
@@ -604,6 +666,102 @@ pub fn deregister(path: &Path, session_id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_unlock_failures_are_reported_without_hiding_the_operation_error() {
+        let failed_unlock = || std::io::Error::other("controlled unlock failure");
+        let error = finish_store_operation(Ok(7), Err(failed_unlock())).unwrap_err();
+        assert!(format!("{error:#}").contains("controlled unlock failure"));
+        let error = finish_store_operation::<()>(
+            Err(anyhow::anyhow!("controlled operation failure")),
+            Err(failed_unlock()),
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("controlled unlock failure"));
+        assert!(message.contains("controlled operation failure"));
+        assert_eq!(finish_store_operation(Ok(7), Ok(())).unwrap(), 7);
+    }
+
+    #[test]
+    fn registry_scope_releases_during_unwind_without_waiting_for_a_duplicate() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let lock = store_lock(&path).unwrap();
+        lock.lock_exclusive().unwrap();
+        let inherited = lock.try_clone().unwrap();
+        let result =
+            std::panic::catch_unwind(|| lock.run::<()>(|| panic!("controlled operation unwind")));
+        assert!(result.is_err());
+        let observer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .unwrap();
+        observer.try_lock_exclusive().unwrap();
+        fs2::FileExt::unlock(&observer).unwrap();
+        drop(inherited);
+    }
+
+    #[test]
+    fn forked_registry_guard_cannot_unlock_its_parents_active_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let lock = store_lock(&path).unwrap();
+        lock.lock_exclusive().unwrap();
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            drop(lock);
+            unsafe { libc::_exit(0) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &raw mut status, 0) }, child);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+        let observer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .unwrap();
+        assert_eq!(
+            observer.try_lock_exclusive().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(lock);
+        observer.try_lock_exclusive().unwrap();
+        fs2::FileExt::unlock(&observer).unwrap();
+    }
+
+    #[test]
+    fn registry_lock_scope_releases_inherited_descriptors() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        for shared in [false, true] {
+            let lock = store_lock(&path).unwrap();
+            if shared {
+                lock.lock_shared().unwrap();
+            } else {
+                lock.lock_exclusive().unwrap();
+            }
+            let inherited = lock.try_clone().unwrap();
+            let observer = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path.with_extension("lock"))
+                .unwrap();
+            assert_eq!(
+                observer.try_lock_exclusive().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            drop(lock);
+            observer
+                .try_lock_exclusive()
+                .expect("the registry scope ended but an inherited descriptor retained its lock");
+            fs2::FileExt::unlock(&observer).unwrap();
+            drop(inherited);
+        }
+    }
 
     #[test]
     fn retained_timestamp_loads_never_repair_old_valid_state_into_an_empty_registry() {
