@@ -496,6 +496,37 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn transcript_timestamp_grammar_keeps_seconds_and_offsets_explicit() {
+        for wire in [
+            "2026-12-10T12:34:56Z",
+            "2026-12-10t12:34:56z",
+            "2026-12-10 12:34:56Z",
+            "2026-12-10T07:34:56-05:00",
+        ] {
+            assert_eq!(
+                parse_timestamp(wire).unwrap().to_rfc3339(),
+                "2026-12-10T12:34:56+00:00"
+            );
+        }
+        for wire in [
+            "2026-12-10",
+            "2026-12-10T12:34:56",
+            "2026-12-10T12:34Z",
+            "2026-12-10T12:34:56+00",
+            "2026-12-10T12:34:56+0000",
+            "2026-12-10T12:34:56UTC",
+            "2026-12-10T12:34:56Z ",
+            "2026-1-2T3:4:5Z",
+            "2026-12-10T12:34:56Z[UTC]",
+        ] {
+            assert!(
+                parse_timestamp(wire).is_none(),
+                "accepted broader grammar: {wire}"
+            );
+        }
+    }
+
+    #[test]
     fn antigravity_history_uses_native_order_and_reloads_an_atomic_replacement() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("history.jsonl");

@@ -957,6 +957,32 @@ pub fn cli_process_is_running(process_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn birth_identity_parser_keeps_the_existing_english_utc_grammar() {
+        for wire in [
+            "Sat Dec 5 12:34:56 2026",
+            "Sat Dec 05 12:34:56 2026",
+            "Sat Dec  5 12:34:56 2026",
+        ] {
+            let parsed = super::parse_identity(wire).unwrap();
+            assert_eq!(
+                parsed.format("%a %b %-d %H:%M:%S %Y").to_string(),
+                "Sat Dec 5 12:34:56 2026"
+            );
+        }
+        for wire in [
+            "2026-12-10T12:34:56Z",
+            "Fri Dec 10 12:34:56 2026",
+            "Thu Dec 10 12:34:56 2026 +0000",
+            "Thu Dec 10 12:34:56",
+        ] {
+            assert!(
+                super::parse_identity(wire).is_none(),
+                "accepted broader birth identity: {wire}"
+            );
+        }
+    }
+
+    #[test]
     fn arguments_keep_spaces_and_empty_strings_apart() {
         let mut buffer = 3_i32.to_ne_bytes().to_vec();
         buffer.extend_from_slice(b"/usr/local/bin/hx\0\0\0hx\0my notes.txt\0\0PATH=/bin\0");

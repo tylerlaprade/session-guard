@@ -170,7 +170,7 @@ pub fn run() -> Result<()> {
     }
 
     write_pid_file()?;
-    publish_reader_identity()?;
+    publish_reader_identity(&paths::daemon_heartbeat()?)?;
     log_line("daemon started")?;
     let mut lockout_watcher = start_lockout_watcher();
     let mut exit_watcher = start_exit_watcher();
@@ -623,7 +623,7 @@ pub fn restore_once(mode: RestoreMode<'_>) -> Result<RestoreSummary> {
     // The previous epoch's final observation, read before this epoch starts
     // writing its own heartbeats.
     let heartbeat = match mode {
-        RestoreMode::Startup => read_daemon_heartbeat(),
+        RestoreMode::Startup => read_daemon_heartbeat()?,
         RestoreMode::Manual | RestoreMode::All | RestoreMode::Held | RestoreMode::Crashed(_) => {
             None
         }
@@ -2699,18 +2699,28 @@ impl DaemonHeartbeat {
     }
 }
 
-fn read_daemon_heartbeat() -> Option<DaemonHeartbeat> {
-    let path = paths::daemon_heartbeat().ok()?;
-    let contents = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&contents).ok().or_else(|| {
-        chrono::DateTime::parse_from_rfc3339(contents.trim())
-            .ok()
-            .map(|timestamp| DaemonHeartbeat {
-                timestamp: timestamp.with_timezone(&chrono::Utc),
-                boot_id: None,
-                reader: None,
-            })
-    })
+fn read_daemon_heartbeat() -> Result<Option<DaemonHeartbeat>> {
+    read_daemon_heartbeat_at(&paths::daemon_heartbeat()?)
+}
+
+fn read_daemon_heartbeat_at(path: &std::path::Path) -> Result<Option<DaemonHeartbeat>> {
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+    if let Ok(heartbeat) = serde_json::from_str(&contents) {
+        return Ok(Some(heartbeat));
+    }
+    let timestamp = chrono::DateTime::parse_from_rfc3339(contents.trim())
+        .with_context(|| format!("unsupported daemon heartbeat; preserved {}", path.display()))?;
+    Ok(Some(DaemonHeartbeat {
+        timestamp: timestamp.with_timezone(&chrono::Utc),
+        boot_id: None,
+        reader: None,
+    }))
 }
 
 fn write_daemon_heartbeat() -> Result<()> {
@@ -2725,19 +2735,19 @@ fn write_daemon_heartbeat() -> Result<()> {
     .context("failed to write daemon heartbeat")
 }
 
-fn publish_reader_identity() -> Result<()> {
-    let mut heartbeat = read_daemon_heartbeat().unwrap_or_else(|| DaemonHeartbeat {
+fn publish_reader_identity(path: &std::path::Path) -> Result<()> {
+    let mut heartbeat = read_daemon_heartbeat_at(path)?.unwrap_or_else(|| DaemonHeartbeat {
         timestamp: chrono::Utc::now(),
         boot_id: process::boot_identifier(),
         reader: None,
     });
     heartbeat.reader = Some(ReaderIdentity::current()?);
-    fs::write(paths::daemon_heartbeat()?, serde_json::to_vec(&heartbeat)?)
+    fs::write(path, serde_json::to_vec(&heartbeat)?)
         .context("failed to publish daemon reader identity")
 }
 
 pub(crate) fn reader_is_ready(previous: &[(i32, String)]) -> Result<bool> {
-    let Some(reader) = read_daemon_heartbeat().and_then(|heartbeat| heartbeat.reader) else {
+    let Some(reader) = read_daemon_heartbeat()?.and_then(|heartbeat| heartbeat.reader) else {
         return Ok(false);
     };
     Ok(reader.is_ready(running_daemon_pid()?, previous))
@@ -4359,6 +4369,71 @@ mod tests {
             reader: None,
         };
         assert!(!legacy.boot_changed(Some("new-boot")));
+    }
+
+    #[test]
+    fn retained_timestamp_heartbeat_reads_preserve_raw_state_and_distinguish_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon-heartbeat");
+        assert!(read_daemon_heartbeat_at(&path).unwrap().is_none());
+        for raw in [
+            "2026-12-10T12:34:56.123456Z",
+            "2016-12-31T23:59:60Z",
+            r#"{"timestamp":"2026-12-10T12:34:56.123456Z","boot_id":"old-boot","reader":null}"#,
+            r#"{"timestamp":"2016-12-31T23:59:60Z","boot_id":"old-boot","reader":null}"#,
+        ] {
+            fs::write(&path, raw).unwrap();
+            let loaded = read_daemon_heartbeat_at(&path);
+            assert!(!matches!(loaded, Ok(None)));
+            if let Ok(Some(heartbeat)) = loaded {
+                let expected = if raw.starts_with('{') {
+                    serde_json::from_str::<serde_json::Value>(raw).unwrap()["timestamp"].clone()
+                } else {
+                    serde_json::json!(raw)
+                };
+                assert_eq!(
+                    serde_json::to_value(heartbeat).unwrap()["timestamp"],
+                    expected
+                );
+            }
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        }
+        for raw in [
+            "unsupported-time",
+            r#"{"timestamp":"unsupported-time","boot_id":"old-boot","reader":null}"#,
+            r#"{"timestamp":"2026-12-10T12:34:56Z","reader":{"pid":"wrong-type"}}"#,
+        ] {
+            fs::write(&path, raw).unwrap();
+            assert!(read_daemon_heartbeat_at(&path).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(read_daemon_heartbeat_at(&path).is_err());
+    }
+
+    #[test]
+    fn reader_identity_publication_preserves_an_unsupported_retained_heartbeat() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon-heartbeat");
+        let raw = br#"{"timestamp":"unsupported-time","boot_id":"old-boot","reader":null}"#;
+        fs::write(&path, raw).unwrap();
+        assert!(publish_reader_identity(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        let valid =
+            r#"{"timestamp":"2026-12-10T12:34:56.123456789Z","boot_id":"old-boot","reader":null}"#;
+        fs::write(&path, valid).unwrap();
+        let before = read_daemon_heartbeat_at(&path).unwrap().unwrap();
+        publish_reader_identity(&path).unwrap();
+        let after = read_daemon_heartbeat_at(&path).unwrap().unwrap();
+        assert_eq!(after.timestamp, before.timestamp);
+        assert_eq!(after.boot_id, before.boot_id);
+        assert_eq!(
+            after.reader.unwrap().pid,
+            i32::try_from(std::process::id()).unwrap()
+        );
     }
 
     #[test]

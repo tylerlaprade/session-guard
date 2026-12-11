@@ -1894,6 +1894,32 @@ mod tests {
     }
 
     #[test]
+    fn native_log_timestamp_grammar_keeps_fraction_and_query_shape() {
+        for (wire, canonical) in [
+            ("2026-12-10 12:34:56+0000", "2026-12-10T12:34:56+00:00"),
+            (
+                "2026-12-10 12:34:56.123456+0000",
+                "2026-12-10T12:34:56.123456+00:00",
+            ),
+        ] {
+            let parsed = logged_at(&json!({"timestamp": wire})).unwrap();
+            assert_eq!(parsed.to_rfc3339(), canonical);
+            assert_eq!(
+                parsed.format("%Y-%m-%d %H:%M:%S+0000").to_string(),
+                "2026-12-10 12:34:56+0000"
+            );
+        }
+        for wire in [
+            "2026-12-10T12:34:56Z",
+            "2026-12-10 12:34+0000",
+            "2026-12-10 12:34:56",
+            "2026-12-10 12:34:56+0000[UTC]",
+        ] {
+            assert!(logged_at(&json!({"timestamp": wire})).is_err());
+        }
+    }
+
+    #[test]
     fn the_banner_and_summary_are_not_events() {
         assert_eq!(
             parse_event("Filtering the log data using ...").unwrap(),

@@ -565,8 +565,22 @@ pub fn repair_if_corrupt(path: &Path) -> Result<Option<PathBuf>> {
     let contents =
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
 
-    if contents.trim().is_empty() || serde_json::from_str::<Vec<SessionRecord>>(&contents).is_ok() {
+    if contents.trim().is_empty() {
         return Ok(None);
+    }
+    match serde_json::from_str::<Vec<SessionRecord>>(&contents) {
+        Ok(_) => return Ok(None),
+        Err(error) => match error.classify() {
+            serde_json::error::Category::Data | serde_json::error::Category::Io => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "session registry is unsupported; preserved {}",
+                        path.display()
+                    )
+                });
+            }
+            serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {}
+        },
     }
 
     let backup = path.with_extension(format!("json.corrupt-{}", Utc::now().timestamp()));
@@ -590,6 +604,156 @@ pub fn deregister(path: &Path, session_id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_timestamp_loads_never_repair_old_valid_state_into_an_empty_registry() {
+        for wire in [
+            "2026-12-10T12:34:56.123456Z",
+            "2026-12-10T12:34:56UTC",
+            "2016-12-31T23:59:60Z",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("active-sessions.json");
+            let raw = serde_json::to_vec(&serde_json::json!([{
+                "session_id":"retained","tool":"codex","directory":"/work",
+                "session_name":null,"registered_at":wire
+            }]))
+            .unwrap();
+            fs::write(&path, &raw).unwrap();
+            assert!(!matches!(repair_if_corrupt(&path), Ok(Some(_))));
+            if let Ok(records) = read_sessions(&path) {
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].session_id, "retained");
+            }
+            assert_eq!(fs::read(&path).unwrap(), raw);
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn retained_timestamp_data_errors_block_registry_mutation_without_quarantine() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("active-sessions.json");
+        let raw = br#"[{"session_id":"retained","tool":"codex","directory":"/work","session_name":null,"registered_at":"unsupported-time"}]"#;
+        fs::write(&path, raw).unwrap();
+        assert!(repair_if_corrupt(&path).is_err());
+        assert!(read_sessions(&path).is_err());
+        let mut mutated = false;
+        assert!(
+            with_sessions_mut(&path, |records| {
+                mutated = true;
+                records.clear();
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!mutated);
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn syntactically_corrupt_registry_keeps_the_existing_quarantine_behavior() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("active-sessions.json");
+        let raw = b"[{\"session_id\":\"interrupted";
+        fs::write(&path, raw).unwrap();
+        let backup = repair_if_corrupt(&path).unwrap().unwrap();
+        assert_eq!(fs::read(backup).unwrap(), raw);
+        assert_eq!(read_sessions(&path).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn stored_timestamp_grammar_preserves_rfc3339_instants_and_rejects_annotations() {
+        let parse = |wire: &str| {
+            serde_json::from_value::<SessionRecord>(serde_json::json!({
+                "session_id":"timestamp-contract","tool":"codex","directory":"/work",
+                "session_name":null,"registered_at":wire
+            }))
+        };
+        for (wire, canonical) in [
+            ("2026-12-10T12:34:56Z", "2026-12-10T12:34:56Z"),
+            ("2026-12-10t12:34:56z", "2026-12-10T12:34:56Z"),
+            ("2026-12-10 12:34:56Z", "2026-12-10T12:34:56Z"),
+            ("2026-12-10T12:34:56.1Z", "2026-12-10T12:34:56.100Z"),
+            ("2026-12-10T12:34:56.123Z", "2026-12-10T12:34:56.123Z"),
+            ("2026-12-10T12:34:56.1234Z", "2026-12-10T12:34:56.123400Z"),
+            ("2026-12-10T12:34:56.123456Z", "2026-12-10T12:34:56.123456Z"),
+            (
+                "2026-12-10T12:34:56.1234567Z",
+                "2026-12-10T12:34:56.123456700Z",
+            ),
+            (
+                "2026-12-10T12:34:56.123456789Z",
+                "2026-12-10T12:34:56.123456789Z",
+            ),
+            ("2026-12-10T07:34:56-05:00", "2026-12-10T12:34:56Z"),
+            ("2026-12-10T12:34:56+00:00", "2026-12-10T12:34:56Z"),
+            ("2026-12-10T12:34:56+0000", "2026-12-10T12:34:56Z"),
+            ("2026-12-10T12:34:56UTC", "2026-12-10T12:34:56Z"),
+            ("2026-12-10T12:34:56Z ", "2026-12-10T12:34:56Z"),
+            ("2026-1-2T3:4:5Z", "2026-01-02T03:04:05Z"),
+        ] {
+            let record = parse(wire).unwrap();
+            let expected = parse(canonical).unwrap().registered_at;
+            assert_eq!(record.registered_at, expected);
+            let stored = serde_json::to_value(&record).unwrap();
+            let restored: SessionRecord = serde_json::from_value(stored).unwrap();
+            assert_eq!(restored.registered_at, expected);
+        }
+        for wire in [
+            "2026-12-10",
+            "2026-12-10T12:34:56",
+            "2026-12-10T12:34Z",
+            "2026-12-10T12:34:56+00",
+            "2026-12-10T12:34:56Z[UTC]",
+        ] {
+            assert!(
+                parse(wire).is_err(),
+                "accepted broader timestamp grammar: {wire}"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_timestamp_nulls_and_unknown_fields_keep_their_existing_shape() {
+        let value = serde_json::json!({
+            "session_id":"timestamp-contract","tool":"codex","directory":"/work",
+            "session_name":null,"registered_at":"2026-12-10T12:34:56Z",
+            "last_seen_at":"2026-12-10T12:34:56.123Z",
+            "dead_at":null,"recoverable_until":null,"ending_at":null,
+            "future_timestamp":"2026-12-10T12:34:56.123456789Z"
+        });
+        let record: SessionRecord = serde_json::from_value(value.clone()).unwrap();
+        let stored = serde_json::to_value(record).unwrap();
+        for field in [
+            "registered_at",
+            "last_seen_at",
+            "dead_at",
+            "recoverable_until",
+            "ending_at",
+            "future_timestamp",
+        ] {
+            assert_eq!(stored[field], value[field], "changed stored field {field}");
+        }
+        let mut invalid = value;
+        invalid["registered_at"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<SessionRecord>(invalid).is_err());
+    }
+
+    #[test]
+    fn retained_leap_second_is_never_silently_changed_to_another_second() {
+        let value = serde_json::json!({
+            "session_id":"timestamp-contract","tool":"codex","directory":"/work",
+            "session_name":null,"registered_at":"2016-12-31T23:59:60Z"
+        });
+        if let Ok(record) = serde_json::from_value::<SessionRecord>(value) {
+            assert_eq!(
+                serde_json::to_value(record).unwrap()["registered_at"],
+                "2016-12-31T23:59:60Z"
+            );
+        }
+    }
 
     #[test]
     fn late_stop_never_reactivates_an_ended_or_recovering_owner() {
