@@ -1,6 +1,6 @@
 mod common;
 
-use chrono::{Duration as Age, Utc};
+use jiff::{SignedDuration as Age, Timestamp};
 use serde_json::{Value, json};
 use std::ffi::{CString, c_char, c_int};
 use std::fs;
@@ -268,7 +268,7 @@ impl Fixture {
             Command::new(root.join(AGENT)).spawn().unwrap()
         });
 
-        let idle_since = Utc::now() - Age::days(1);
+        let idle_since = Timestamp::now() - Age::from_hours(24);
         fs::write(config.join("terminal"), "alacritty\n").unwrap();
         let sessions = tool.map(|tool| {
             json!({
@@ -285,7 +285,7 @@ impl Fixture {
         .unwrap();
         fs::write(
             config.join("daemon-heartbeat"),
-            json!({"timestamp": Utc::now(), "boot_id": "previous-boot"}).to_string(),
+            json!({"timestamp": Timestamp::now(), "boot_id": "previous-boot"}).to_string(),
         )
         .unwrap();
         Self {
@@ -1009,8 +1009,8 @@ fn answers_for_requests_open_before_the_launch_come_first() {
     // Asked a moment before the launch, and one asked after it that the
     // stream delivers instead.
     let at = |offset: i64| {
-        (Utc::now() + Age::seconds(offset))
-            .format("%Y-%m-%d %H:%M:%S%.6f+0000")
+        (Timestamp::now() + Age::from_secs(offset))
+            .strftime("%Y-%m-%d %H:%M:%S%.6f+0000")
             .to_string()
     };
     let mut asked = requested();
@@ -1109,8 +1109,8 @@ fn a_policy_request_open_at_launch_is_no_launches(policy_answered_first: bool) {
     let asked = |line: Value| {
         let mut line = line;
         line["timestamp"] = json!(
-            (Utc::now() - Age::seconds(1))
-                .format("%Y-%m-%d %H:%M:%S%.6f+0000")
+            (Timestamp::now() - Age::from_secs(1))
+                .strftime("%Y-%m-%d %H:%M:%S%.6f+0000")
                 .to_string()
         );
         line

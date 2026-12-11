@@ -324,9 +324,18 @@ pub fn claude_lost_message(record: &SessionRecord) -> Option<String> {
 
 fn claude_lost_message_in(record: &SessionRecord, home: &std::path::Path) -> Option<String> {
     let saved_until = judge_backward(record.transcript_path.as_ref()?, |entry| {
-        chrono::DateTime::parse_from_rfc3339(entry["timestamp"].as_str()?)
+        crate::timestamps::rfc3339(entry["timestamp"].as_str()?)
             .ok()
-            .map(|saved| saved.timestamp_millis())
+            .and_then(|saved| {
+                saved
+                    .round(
+                        jiff::TimestampRound::new()
+                            .smallest(jiff::Unit::Millisecond)
+                            .mode(jiff::RoundMode::Floor),
+                    )
+                    .ok()
+            })
+            .map(jiff::Timestamp::as_millisecond)
     })?;
     let entry = judge_backward(&home.join("history.jsonl"), |entry| {
         if entry["timestamp"].as_i64()? <= saved_until {

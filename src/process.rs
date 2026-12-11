@@ -421,9 +421,9 @@ pub fn process_start_identity(pid: i32) -> Result<String> {
     }
     let info = unsafe { info.assume_init() };
     let timestamp = i64::try_from(info.pbi_start_tvsec)?;
-    let started = chrono::DateTime::from_timestamp(timestamp, 0)
+    let started = jiff::Timestamp::from_second(timestamp)
         .with_context(|| format!("invalid kernel start time for pid {pid}"))?;
-    Ok(started.format("%a %b %-d %H:%M:%S %Y").to_string())
+    Ok(started.strftime("%a %b %-d %H:%M:%S %Y").to_string())
 }
 
 #[cfg(test)]
@@ -587,10 +587,7 @@ impl ProcessSnapshot {
 
     /// Start times of the running processes of `executable`. The oldest is the
     /// terminal instance itself, with its per-surface helpers being younger.
-    pub fn instance_starts(
-        &self,
-        executable: &str,
-    ) -> std::collections::BTreeSet<chrono::NaiveDateTime> {
+    pub fn instance_starts(&self, executable: &str) -> std::collections::BTreeSet<jiff::Timestamp> {
         self.processes
             .values()
             .filter(|(_, comm)| runs_executable(comm, executable))
@@ -607,8 +604,8 @@ fn runs_executable(comm: &str, executable: &str) -> bool {
     }
 }
 
-pub(crate) fn parse_identity(identity: &str) -> Option<chrono::NaiveDateTime> {
-    chrono::NaiveDateTime::parse_from_str(identity, "%a %b %d %H:%M:%S %Y").ok()
+pub(crate) fn parse_identity(identity: &str) -> Option<jiff::Timestamp> {
+    crate::timestamps::birth(identity).ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -965,7 +962,7 @@ mod tests {
         ] {
             let parsed = super::parse_identity(wire).unwrap();
             assert_eq!(
-                parsed.format("%a %b %-d %H:%M:%S %Y").to_string(),
+                parsed.strftime("%a %b %-d %H:%M:%S %Y").to_string(),
                 "Sat Dec 5 12:34:56 2026"
             );
         }

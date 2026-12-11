@@ -3,8 +3,8 @@ use crate::process::{self, ProcInfo, ProcessIdentityStatus};
 use crate::sessions::{self, SessionRecord};
 use crate::{Tool, process::process_start_identity};
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use fs2::FileExt;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -30,8 +30,10 @@ struct OwnedTargetMarker {
     owner_session_id: Option<String>,
     tool: Tool,
     owner_process: ProcessIdentity,
-    created_at: DateTime<Utc>,
-    last_used_at: DateTime<Utc>,
+    #[serde(deserialize_with = "crate::timestamps::stored")]
+    created_at: Timestamp,
+    #[serde(deserialize_with = "crate::timestamps::stored")]
+    last_used_at: Timestamp,
 }
 
 #[derive(Debug)]
@@ -339,7 +341,7 @@ fn update_owned_target(owner_dir: &Path, owner: &ResolvedOwner) -> Result<PathBu
         None
     };
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let marker = OwnedTargetMarker {
         version: MARKER_VERSION,
         target_session_id: owner.target_session_id.clone(),
@@ -582,7 +584,6 @@ fn validate_session_id(session_id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration as ChronoDuration;
 
     const SESSION_ID: &str = "019f4dda-65d2-7440-ba13-f2307c90e7f6";
 
@@ -919,6 +920,6 @@ mod tests {
 
         assert_eq!(first.created_at, second.created_at);
         assert!(second.last_used_at >= first.last_used_at);
-        assert!(second.last_used_at - first.last_used_at < ChronoDuration::seconds(1));
+        assert!(second.last_used_at - first.last_used_at < jiff::SignedDuration::from_secs(1));
     }
 }

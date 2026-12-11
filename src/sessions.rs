@@ -1,8 +1,8 @@
 use crate::Tool;
 use crate::process;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, Utc};
 use fs2::FileExt;
+use jiff::{SignedDuration as Duration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -10,6 +10,16 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_RECOVERABLE_DAYS: i64 = 7;
+
+fn recovery_deadline(timestamp: Timestamp) -> Option<Timestamp> {
+    match timestamp.checked_add(Duration::from_hours(DEFAULT_RECOVERABLE_DAYS * 24)) {
+        Ok(deadline) => Some(deadline),
+        Err(error) => {
+            eprintln!("cannot determine the recovery expiry; keeping the session: {error}");
+            None
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -23,8 +33,8 @@ fn default_state() -> SessionState {
     SessionState::Active
 }
 
-fn now() -> DateTime<Utc> {
-    Utc::now()
+fn now() -> Timestamp {
+    Timestamp::now()
 }
 
 // A restored session's launcher runs the build that launched it, for as long
@@ -57,21 +67,26 @@ pub struct SessionRecord {
     #[serde(default)]
     pub transcript_path: Option<PathBuf>,
     pub session_name: Option<String>,
-    pub registered_at: DateTime<Utc>,
+    #[serde(deserialize_with = "crate::timestamps::stored")]
+    pub registered_at: Timestamp,
     #[serde(default = "now")]
-    pub last_seen_at: DateTime<Utc>,
+    #[serde(deserialize_with = "crate::timestamps::stored")]
+    pub last_seen_at: Timestamp,
     #[serde(default = "default_state")]
     pub state: SessionState,
     #[serde(default)]
-    pub dead_at: Option<DateTime<Utc>>,
+    #[serde(deserialize_with = "crate::timestamps::stored_optional")]
+    pub dead_at: Option<Timestamp>,
     #[serde(default)]
-    pub recoverable_until: Option<DateTime<Utc>>,
+    #[serde(deserialize_with = "crate::timestamps::stored_optional")]
+    pub recoverable_until: Option<Timestamp>,
     // When a hook-driven SessionEnd arrived. The daemon settles the record
     // once the aftermath is visible (daemon::settle_endings): retired when the
     // terminal that owned the tab outlived it, recoverable when the terminal
     // went down with it.
     #[serde(default)]
-    pub ending_at: Option<DateTime<Utc>>,
+    #[serde(deserialize_with = "crate::timestamps::stored_optional")]
+    pub ending_at: Option<Timestamp>,
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
@@ -152,7 +167,7 @@ impl SessionRecord {
         session_name: Option<String>,
         source: Option<String>,
     ) -> Self {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Self {
             session_id,
             tool,
@@ -199,7 +214,7 @@ impl SessionRecord {
         session_id: String,
         directory: PathBuf,
         transcript_path: PathBuf,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
     ) -> Self {
         Self {
             session_id,
@@ -217,7 +232,7 @@ impl SessionRecord {
             last_seen_at: timestamp,
             state: SessionState::Recoverable,
             dead_at: Some(timestamp),
-            recoverable_until: Some(timestamp + Duration::days(DEFAULT_RECOVERABLE_DAYS)),
+            recoverable_until: recovery_deadline(timestamp),
             ending_at: None,
             source: Some("transcript-fallback".to_string()),
             restore_pending: false,
@@ -258,7 +273,7 @@ impl SessionRecord {
             return;
         }
         self.state = SessionState::Ending;
-        self.ending_at.get_or_insert(Utc::now());
+        self.ending_at.get_or_insert(Timestamp::now());
     }
 
     pub fn mark_recoverable(&mut self) {
@@ -268,11 +283,12 @@ impl SessionRecord {
                 self.restore_prompt_taken = false;
             }
         }
-        let dead_at = self.ending_at.unwrap_or_else(Utc::now);
+        let dead_at = self.ending_at.unwrap_or_else(Timestamp::now);
         self.state = SessionState::Recoverable;
         self.dead_at.get_or_insert(dead_at);
-        self.recoverable_until
-            .get_or_insert(dead_at + Duration::days(DEFAULT_RECOVERABLE_DAYS));
+        if self.recoverable_until.is_none() {
+            self.recoverable_until = recovery_deadline(dead_at);
+        }
     }
 
     pub fn mark_active(&mut self) {
@@ -284,7 +300,7 @@ impl SessionRecord {
         self.ending_at = None;
         self.crashed_by = None;
         self.restore_prompt_taken = false;
-        self.last_seen_at = Utc::now();
+        self.last_seen_at = Timestamp::now();
         if self.source.as_deref() == Some("restored") {
             self.source = None;
         }
@@ -294,7 +310,7 @@ impl SessionRecord {
         !self.restore_pending
             && self
                 .recoverable_until
-                .is_some_and(|until| until < Utc::now())
+                .is_some_and(|until| until < Timestamp::now())
     }
 }
 
@@ -644,7 +660,7 @@ pub fn repair_if_corrupt(path: &Path) -> Result<Option<PathBuf>> {
             },
         }
 
-        let backup = path.with_extension(format!("json.corrupt-{}", Utc::now().timestamp()));
+        let backup = path.with_extension(format!("json.corrupt-{}", Timestamp::now().as_second()));
         fs::rename(path, &backup).with_context(|| {
             format!(
                 "failed to preserve corrupt session file as {}",
@@ -666,6 +682,38 @@ pub fn deregister(path: &Path, session_id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrepresentable_recovery_expiry_keeps_the_retained_instant_and_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let mut record = SessionRecord::from_transcript(
+            crate::tool("codex"),
+            "timestamp-boundary".into(),
+            PathBuf::from("/work"),
+            PathBuf::from("/work/transcript"),
+            Timestamp::MAX,
+        );
+        assert_eq!(record.recoverable_until, None);
+        assert!(!record.recoverable_expired());
+        record.state = SessionState::Ending;
+        record.ending_at = Some(Timestamp::MAX);
+        fs::write(&path, serde_json::to_vec(&[record]).unwrap()).unwrap();
+        with_sessions_mut(&path, |records| {
+            records[0].mark_recoverable();
+            Ok(())
+        })
+        .unwrap();
+        let mut retained = read_sessions(&path).unwrap().remove(0);
+        assert_eq!(retained.registered_at, Timestamp::MAX);
+        assert_eq!(retained.dead_at, Some(Timestamp::MAX));
+        assert_eq!(retained.recoverable_until, None);
+        assert!(!retained.recoverable_expired());
+        let known_deadline = Timestamp::now();
+        retained.recoverable_until = Some(known_deadline);
+        retained.mark_recoverable();
+        assert_eq!(retained.recoverable_until, Some(known_deadline));
+    }
 
     #[test]
     fn registry_unlock_failures_are_reported_without_hiding_the_operation_error() {
@@ -1140,10 +1188,10 @@ mod tests {
             None,
             None,
         );
-        record.last_seen_at = Utc::now() - Duration::days(3);
+        record.last_seen_at = Timestamp::now() - Duration::from_hours(72);
         record.mark_recoverable();
         assert!(record.restore_pending);
-        record.recoverable_until = Some(Utc::now() - Duration::days(1));
+        record.recoverable_until = Some(Timestamp::now() - Duration::from_hours(24));
         assert!(!record.recoverable_expired());
         record.mark_active();
         assert!(!record.restore_pending);
@@ -1349,7 +1397,7 @@ mod tests {
         assert_eq!(session.dead_at, Some(ending_at));
         assert_eq!(
             session.recoverable_until,
-            Some(ending_at + Duration::days(DEFAULT_RECOVERABLE_DAYS))
+            Some(ending_at + Duration::from_hours(DEFAULT_RECOVERABLE_DAYS * 24))
         );
 
         session.mark_active();

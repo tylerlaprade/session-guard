@@ -1,8 +1,8 @@
 use crate::Tool;
 use crate::sessions::SessionRecord;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use fs2::FileExt;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -15,7 +15,8 @@ pub struct LastSessionRecord {
     pub shell_pid: i32,
     pub shell_pid_started_at: String,
     pub directory: PathBuf,
-    pub ended_at: DateTime<Utc>,
+    #[serde(deserialize_with = "crate::timestamps::stored")]
+    pub ended_at: Timestamp,
     #[serde(flatten)]
     pub unknown_fields: crate::sessions::UnknownFields,
 }
@@ -28,7 +29,7 @@ impl LastSessionRecord {
             shell_pid: session.shell_pid?,
             shell_pid_started_at: session.shell_pid_started_at.clone()?,
             directory: session.directory.clone(),
-            ended_at: Utc::now(),
+            ended_at: Timestamp::now(),
             unknown_fields: crate::sessions::UnknownFields::new(),
         })
     }

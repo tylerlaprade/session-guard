@@ -10,12 +10,12 @@
 
 use crate::process::ProcInfo;
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::path::{Path, PathBuf};
 
 /// What a discovered session tells us: its id, its working directory, and when
 /// it was last active.
-pub type SessionMetadata = (String, PathBuf, DateTime<Utc>);
+pub type SessionMetadata = (String, PathBuf, Timestamp);
 pub type MetadataReader = fn(&Path) -> Result<Option<SessionMetadata>>;
 
 // The tools run hooks with whatever PATH launched them, which lacks the login

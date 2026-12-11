@@ -1551,7 +1551,7 @@ fn wait_for_restore_owner(
     tab: Option<&str>,
 ) -> Result<()> {
     // Start times count whole seconds, and the tab was opened before this.
-    let typed_at = chrono::Utc::now().naive_utc() - chrono::Duration::seconds(5);
+    let typed_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
     let found = tab.map_or(Found::Since(typed_at), Found::InTab);
     let deadline = Instant::now() + RESTORE_RECEIPT_TIMEOUT;
     for attempt in 0_u32.. {
@@ -1590,7 +1590,7 @@ fn wait_for_restore_owner(
 #[derive(Clone, Copy)]
 enum Found<'a> {
     InTab(&'a str),
-    Since(chrono::NaiveDateTime),
+    Since(jiff::Timestamp),
     Anywhere,
 }
 
@@ -1942,11 +1942,11 @@ pub(crate) fn ending_verdict(
     }
 }
 
-fn ending_settled(session: &SessionRecord, now: chrono::DateTime<chrono::Utc>) -> bool {
+fn ending_settled(session: &SessionRecord, now: jiff::Timestamp) -> bool {
     session.state == SessionState::Ending
         && session
             .ending_at
-            .is_some_and(|ending_at| (now - ending_at).num_seconds() >= SESSION_END_GRACE_SECS)
+            .is_some_and(|ending_at| (now - ending_at).as_secs() >= SESSION_END_GRACE_SECS)
 }
 
 fn remember(last_sessions_path: &std::path::Path, session: &SessionRecord) -> Result<()> {
@@ -1958,9 +1958,9 @@ fn remember(last_sessions_path: &std::path::Path, session: &SessionRecord) -> Re
 
 #[derive(Debug, Default)]
 struct TerminalWatch {
-    seen: Option<BTreeSet<chrono::NaiveDateTime>>,
-    current: Option<chrono::NaiveDateTime>,
-    pending: Option<chrono::NaiveDateTime>,
+    seen: Option<BTreeSet<jiff::Timestamp>>,
+    current: Option<jiff::Timestamp>,
+    pending: Option<jiff::Timestamp>,
     returned: Option<ReturnedTerminal>,
     instance_pid: Option<i32>,
     down_since: Option<std::time::Instant>,
@@ -1968,7 +1968,7 @@ struct TerminalWatch {
 
 #[derive(Debug)]
 struct ReturnedTerminal {
-    started_at: chrono::NaiveDateTime,
+    started_at: jiff::Timestamp,
     attempted: HashSet<String>,
 }
 
@@ -1980,10 +1980,10 @@ impl TerminalWatch {
     // terminal, has been seen before.
     fn relaunched(
         &mut self,
-        instances: &BTreeSet<chrono::NaiveDateTime>,
-        now: chrono::NaiveDateTime,
+        instances: &BTreeSet<jiff::Timestamp>,
+        now: jiff::Timestamp,
         scriptable: bool,
-    ) -> Option<chrono::NaiveDateTime> {
+    ) -> Option<jiff::Timestamp> {
         let current = instances.first().copied();
         let Some(seen) = self.seen.as_mut() else {
             self.seen = Some(instances.clone());
@@ -1997,7 +1997,7 @@ impl TerminalWatch {
             self.pending = fresh;
         }
         let started = self.pending?;
-        if !scriptable && (now - started).num_seconds() < TERMINAL_RELAUNCH_SETTLE_SECS {
+        if !scriptable && (now - started).as_secs() < TERMINAL_RELAUNCH_SETTLE_SECS {
             return None;
         }
         self.pending.take()
@@ -2153,14 +2153,14 @@ fn terminal_returned_with_victims(
     let configured = configured_terminal().ok();
     let sessions = sessions::read_sessions(&paths::sessions_file()?)?;
     let terminals = terminals_in_use(configured, &sessions);
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let mut found = false;
     for terminal in terminals {
         let watch = watches.entry(terminal).or_default();
         watch.instance_pid = processes.instance_pid(terminal.process_name());
         if let Some(started_at) = watch.relaunched(
             &processes.instance_starts(terminal.process_name()),
-            now.naive_utc(),
+            now,
             terminal.ready_when_it_answers() || (tab_offered && configured == Some(terminal)),
         ) {
             log_line(&format!(
@@ -2258,7 +2258,7 @@ fn settle_endings_at(
     last_sessions_path: &Path,
     observe: impl Fn(&SessionRecord) -> Result<bool>,
 ) -> Result<SettleSummary> {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let _ = sessions::repair_if_corrupt(path)?;
     let candidates: Vec<_> = sessions::read_sessions(path)?
         .into_iter()
@@ -2350,7 +2350,7 @@ fn settle_endings_at(
 // terminal going down: it stays recoverable but no longer reopens on its own.
 fn release_closed_tabs(processes: &ProcessSnapshot) -> Result<usize> {
     let path = paths::sessions_file()?;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let terminal = configured_terminal().ok();
     let releasable = |session: &SessionRecord| {
         closed_under_running_terminal(
@@ -2401,7 +2401,7 @@ fn unattempted_crashes(
 
 fn reopen_in_living_tabs(processes: &ProcessSnapshot) -> Result<Vec<SessionRecord>> {
     let path = paths::sessions_file()?;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let crashed_in_this_snapshot =
         |session: &SessionRecord| crashed_in_living_tab(session, processes, now);
     let crashed: Vec<SessionRecord> = sessions::read_sessions(&path)?
@@ -2555,13 +2555,13 @@ fn retype_in_tab(
 fn crashed_in_living_tab(
     session: &SessionRecord,
     processes: &ProcessSnapshot,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> bool {
     session.state == SessionState::Recoverable
         && session.restore_pending
         && session
             .dead_at
-            .is_some_and(|dead_at| (now - dead_at).num_seconds() >= SESSION_END_GRACE_SECS)
+            .is_some_and(|dead_at| (now - dead_at).as_secs() >= SESSION_END_GRACE_SECS)
         && (session.crashed_by.is_some() || ends_its_record_on_every_exit(session))
         && session_shell_is_alive(session, processes)
 }
@@ -2629,14 +2629,14 @@ fn closed_under_running_terminal(
     session: &SessionRecord,
     processes: &ProcessSnapshot,
     terminal_executable: Option<&str>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> bool {
     session.state == SessionState::Recoverable
         && session.restore_pending
         && session.crashed_by.is_none()
         && session
             .dead_at
-            .is_some_and(|dead_at| (now - dead_at).num_seconds() >= SESSION_END_GRACE_SECS)
+            .is_some_and(|dead_at| (now - dead_at).as_secs() >= SESSION_END_GRACE_SECS)
         && ending_verdict(session, processes, terminal_executable) == EndingVerdict::Retire
         && !session_shell_is_alive(session, processes)
 }
@@ -2660,7 +2660,8 @@ fn crashed_out_of_its_tab(
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DaemonHeartbeat {
-    timestamp: chrono::DateTime<chrono::Utc>,
+    #[serde(deserialize_with = "crate::timestamps::stored")]
+    timestamp: jiff::Timestamp,
     boot_id: Option<String>,
     #[serde(default)]
     reader: Option<ReaderIdentity>,
@@ -2714,10 +2715,10 @@ fn read_daemon_heartbeat_at(path: &std::path::Path) -> Result<Option<DaemonHeart
     if let Ok(heartbeat) = serde_json::from_str(&contents) {
         return Ok(Some(heartbeat));
     }
-    let timestamp = chrono::DateTime::parse_from_rfc3339(contents.trim())
+    let timestamp = crate::timestamps::rfc3339(contents.trim())
         .with_context(|| format!("unsupported daemon heartbeat; preserved {}", path.display()))?;
     Ok(Some(DaemonHeartbeat {
-        timestamp: timestamp.with_timezone(&chrono::Utc),
+        timestamp,
         boot_id: None,
         reader: None,
     }))
@@ -2727,7 +2728,7 @@ fn write_daemon_heartbeat() -> Result<()> {
     fs::write(
         paths::daemon_heartbeat()?,
         serde_json::to_vec(&DaemonHeartbeat {
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             boot_id: process::boot_identifier(),
             reader: Some(ReaderIdentity::current()?),
         })?,
@@ -2737,7 +2738,7 @@ fn write_daemon_heartbeat() -> Result<()> {
 
 fn publish_reader_identity(path: &std::path::Path) -> Result<()> {
     let mut heartbeat = read_daemon_heartbeat_at(path)?.unwrap_or_else(|| DaemonHeartbeat {
-        timestamp: chrono::Utc::now(),
+        timestamp: jiff::Timestamp::now(),
         boot_id: process::boot_identifier(),
         reader: None,
     });
@@ -2831,7 +2832,9 @@ pub fn log_line(message: &str) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
 
-    let timestamp = chrono::Utc::now().to_rfc3339();
+    let timestamp = jiff::Timestamp::now()
+        .display_with_offset(jiff::tz::Offset::UTC)
+        .to_string();
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -3088,7 +3091,7 @@ mod tests {
         let mut session = sample(crate::tool("codex"), "idle");
         session.pid = None;
         session.shell_pid = None;
-        session.last_seen_at = Utc::now() - Duration::days(3);
+        session.last_seen_at = Timestamp::now() - Duration::from_hours(72);
         assert!(needs_terminal_restore(&session, &processes));
         session.mark_recoverable();
         assert!(needs_terminal_restore(&session, &processes));
@@ -3096,7 +3099,7 @@ mod tests {
         assert!(!needs_terminal_restore(&session, &processes));
     }
     use crate::sessions::SessionRecord;
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration as Duration, Timestamp};
     use std::path::PathBuf;
 
     fn sample(tool: Tool, id: &str) -> SessionRecord {
@@ -3150,7 +3153,8 @@ mod tests {
             }
             sessions::with_sessions_mut(&path, |records| {
                 records[0].ending_at = Some(
-                    chrono::Utc::now() - chrono::Duration::seconds(SESSION_END_GRACE_SECS + 1),
+                    jiff::Timestamp::now()
+                        - jiff::SignedDuration::from_secs(SESSION_END_GRACE_SECS + 1),
                 );
                 Ok(())
             })
@@ -3235,7 +3239,7 @@ mod tests {
     #[test]
     fn a_restore_finds_the_process_it_started_by_its_exact_command() {
         let mut editor = sample(Tool::editor(), "sleep-1");
-        let typed_at = chrono::Utc::now().naive_utc() - chrono::Duration::seconds(1);
+        let typed_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
         let mut started = std::process::Command::new("/bin/sleep")
             .arg("29.5")
             .spawn()
@@ -3753,7 +3757,7 @@ mod tests {
             assert_eq!(record.state, SessionState::Recoverable);
             assert!(!ending_settled(
                 &record,
-                chrono::Utc::now() + chrono::Duration::days(1)
+                jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24)
             ));
         }
     }
@@ -3854,7 +3858,7 @@ mod tests {
         ending.pid = Some(i32::try_from(std::process::id()).unwrap());
         ending.pid_started_at = process::process_start_identity(ending.pid.unwrap()).ok();
         ending.mark_ending();
-        ending.ending_at = Some(chrono::Utc::now() - chrono::Duration::seconds(20));
+        ending.ending_at = Some(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(20));
         sessions::register(&path, ending.clone()).unwrap();
         let original = std::fs::read(&path).unwrap();
         let summary =
@@ -3900,7 +3904,7 @@ mod tests {
         ending.pid = Some(i32::try_from(std::process::id()).unwrap());
         ending.pid_started_at = process::process_start_identity(ending.pid.unwrap()).ok();
         ending.mark_ending();
-        ending.ending_at = Some(chrono::Utc::now() - chrono::Duration::seconds(20));
+        ending.ending_at = Some(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(20));
         let direct = serde_json::json!({"thread":{"id":"ending","canAcceptDirectInput":true}});
         let connected = serde_json::json!({"data":[{"name":"codex_tui","httpOrigin":"http://127.0.0.1:61224"}]});
         let rejection = serde_json::json!({"code":-32603,"message":"native observation temporarily unavailable"});
@@ -3991,7 +3995,7 @@ mod tests {
         ending.pid = Some(i32::try_from(std::process::id()).unwrap());
         ending.pid_started_at = process::process_start_identity(ending.pid.unwrap()).ok();
         ending.mark_ending();
-        ending.ending_at = Some(chrono::Utc::now() - chrono::Duration::seconds(20));
+        ending.ending_at = Some(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(20));
         sessions::register(&path, ending).unwrap();
         let before = std::fs::read(&path).unwrap();
         let summary = settle_endings_at(&path, &last, |record| {
@@ -4032,7 +4036,7 @@ mod tests {
             .unwrap()
             .clone();
         fixture.mark_ending();
-        fixture.ending_at = Some(chrono::Utc::now() - chrono::Duration::seconds(20));
+        fixture.ending_at = Some(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(20));
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("sessions.json");
         let last = folder.path().join("last.json");
@@ -4356,7 +4360,7 @@ mod tests {
     #[test]
     fn a_reboot_is_distinct_from_a_daemon_restart() {
         let heartbeat = DaemonHeartbeat {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             boot_id: Some("previous-boot".to_string()),
             reader: None,
         };
@@ -4364,7 +4368,7 @@ mod tests {
         assert!(!heartbeat.boot_changed(Some("previous-boot")));
         assert!(!heartbeat.boot_changed(None));
         let legacy = DaemonHeartbeat {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             boot_id: None,
             reader: None,
         };
@@ -4448,7 +4452,7 @@ mod tests {
         reader.started_at = "Wed Jan 1 00:00:00 2020".to_string();
         assert!(!reader.is_ready(Some(reader.pid), &[]));
         let old: DaemonHeartbeat = serde_json::from_value(serde_json::json!({
-            "timestamp": Utc::now(), "boot_id": "current-boot"
+            "timestamp": Timestamp::now(), "boot_id": "current-boot"
         }))
         .unwrap();
         assert!(old.reader.is_none());
@@ -4529,7 +4533,7 @@ mod tests {
         let mut session = ended_session(i32::MAX, "Fri Jan 1 00:00:00 2100");
         session.mark_recoverable();
         let died = session.dead_at.unwrap();
-        let settled = died + chrono::Duration::seconds(SESSION_END_GRACE_SECS);
+        let settled = died + jiff::SignedDuration::from_secs(SESSION_END_GRACE_SECS);
         assert!(!closed_under_running_terminal(
             &session,
             &processes,
@@ -4573,7 +4577,8 @@ mod tests {
         let terminal = own_executable();
         let mut closed = ended_session(i32::MAX, "Fri Jan 1 00:00:00 2100");
         closed.mark_recoverable();
-        let settled = closed.dead_at.unwrap() + chrono::Duration::seconds(SESSION_END_GRACE_SECS);
+        let settled =
+            closed.dead_at.unwrap() + jiff::SignedDuration::from_secs(SESSION_END_GRACE_SECS);
         assert!(closed_under_running_terminal(
             &closed,
             &processes,
@@ -4639,7 +4644,7 @@ mod tests {
             session
         };
         let settled = |session: &SessionRecord| {
-            session.dead_at.unwrap() + chrono::Duration::seconds(SESSION_END_GRACE_SECS)
+            session.dead_at.unwrap() + jiff::SignedDuration::from_secs(SESSION_END_GRACE_SECS)
         };
         let claude = crashed(crate::tool("claude"));
         assert!(crashed_in_living_tab(&claude, &processes, settled(&claude)));
@@ -4675,66 +4680,66 @@ mod tests {
     #[test]
     fn ending_settles_only_after_the_grace_period() {
         let mut session = sample(crate::tool("claude"), "abc");
-        assert!(!ending_settled(&session, Utc::now()));
+        assert!(!ending_settled(&session, Timestamp::now()));
         session.mark_ending();
         let ending_at = session.ending_at.unwrap();
         assert!(!ending_settled(
             &session,
-            ending_at + Duration::seconds(SESSION_END_GRACE_SECS - 1)
+            ending_at + Duration::from_secs(SESSION_END_GRACE_SECS - 1)
         ));
         assert!(ending_settled(
             &session,
-            ending_at + Duration::seconds(SESSION_END_GRACE_SECS)
+            ending_at + Duration::from_secs(SESSION_END_GRACE_SECS)
         ));
     }
 
-    fn instances(starts: &[chrono::NaiveDateTime]) -> BTreeSet<chrono::NaiveDateTime> {
+    fn instances(starts: &[jiff::Timestamp]) -> BTreeSet<jiff::Timestamp> {
         starts.iter().copied().collect()
     }
 
     #[test]
     fn terminal_watch_does_not_treat_an_existing_survivor_as_a_relaunch() {
-        let now = Utc::now().naive_utc();
-        let old = now - Duration::hours(2);
-        let survivor = now - Duration::hours(1);
+        let now = Timestamp::now();
+        let old = now - Duration::from_hours(2);
+        let survivor = now - Duration::from_hours(1);
         let mut watch = TerminalWatch::default();
         assert_eq!(
             watch.relaunched(&instances(&[old, survivor]), now, false),
             None
         );
         assert_eq!(
-            watch.relaunched(&instances(&[survivor]), now + Duration::seconds(5), false),
+            watch.relaunched(&instances(&[survivor]), now + Duration::from_secs(5), false),
             None
         );
     }
 
     #[test]
     fn terminal_watch_does_not_treat_a_missing_snapshot_as_a_relaunch() {
-        let now = Utc::now().naive_utc();
-        let old = now - Duration::hours(2);
+        let now = Timestamp::now();
+        let old = now - Duration::from_hours(2);
         let mut watch = TerminalWatch::default();
         assert_eq!(watch.relaunched(&instances(&[old]), now, false), None);
         assert_eq!(
-            watch.relaunched(&instances(&[]), now + Duration::seconds(5), false),
+            watch.relaunched(&instances(&[]), now + Duration::from_secs(5), false),
             None
         );
         assert_eq!(
-            watch.relaunched(&instances(&[old]), now + Duration::seconds(10), false),
+            watch.relaunched(&instances(&[old]), now + Duration::from_secs(10), false),
             None
         );
     }
 
     #[test]
     fn terminal_watch_reports_a_relaunch_once_the_new_instance_can_be_scripted() {
-        let now = Utc::now().naive_utc();
-        let old = now - Duration::hours(2);
-        let fresh = now + Duration::seconds(1);
+        let now = Timestamp::now();
+        let old = now - Duration::from_hours(2);
+        let fresh = now + Duration::from_secs(1);
         let mut watch = TerminalWatch::default();
 
         assert_eq!(watch.relaunched(&instances(&[old]), now, false), None);
         assert_eq!(watch.relaunched(&instances(&[old]), now, false), None);
         assert_eq!(watch.relaunched(&instances(&[fresh]), fresh, false), None);
-        let settled_at = fresh + Duration::seconds(TERMINAL_RELAUNCH_SETTLE_SECS);
+        let settled_at = fresh + Duration::from_secs(TERMINAL_RELAUNCH_SETTLE_SECS);
         assert_eq!(
             watch.relaunched(&instances(&[fresh]), settled_at, false),
             Some(fresh)
@@ -4747,29 +4752,29 @@ mod tests {
 
     #[test]
     fn terminal_watch_treats_none_then_some_as_a_relaunch() {
-        let now = Utc::now().naive_utc();
-        let back = now + Duration::seconds(1);
+        let now = Timestamp::now();
+        let back = now + Duration::from_secs(1);
         let mut watch = TerminalWatch::default();
 
         assert_eq!(
-            watch.relaunched(&instances(&[back - Duration::hours(1)]), now, false),
+            watch.relaunched(&instances(&[back - Duration::from_hours(1)]), now, false),
             None
         );
         assert_eq!(watch.relaunched(&instances(&[]), now, false), None);
         assert_eq!(watch.relaunched(&instances(&[]), now, false), None);
         assert_eq!(
-            watch.relaunched(&instances(&[back]), back + Duration::seconds(5), false),
+            watch.relaunched(&instances(&[back]), back + Duration::from_secs(5), false),
             Some(back)
         );
     }
 
     #[test]
     fn terminal_watch_ignores_a_daemon_that_starts_with_no_terminal() {
-        let now = Utc::now().naive_utc();
+        let now = Timestamp::now();
         let mut watch = TerminalWatch::default();
         assert_eq!(watch.relaunched(&instances(&[]), now, false), None);
         assert_eq!(
-            watch.relaunched(&instances(&[now]), now + Duration::seconds(5), false),
+            watch.relaunched(&instances(&[now]), now + Duration::from_secs(5), false),
             Some(now)
         );
     }
@@ -4778,21 +4783,25 @@ mod tests {
     fn terminal_watch_reports_a_relaunch_it_last_checked_for_after_the_launch() {
         // 2026-09-25: Ghostty came back at :48.0, and the previous check read
         // the clock at :49 after a slow registry pass on a snapshot from :47.
-        let launched = Utc::now().naive_utc();
-        let old = launched - Duration::hours(2);
+        let launched = Timestamp::now();
+        let old = launched - Duration::from_hours(2);
         let mut watch = TerminalWatch::default();
         assert_eq!(
-            watch.relaunched(&instances(&[old]), launched - Duration::seconds(10), false),
+            watch.relaunched(
+                &instances(&[old]),
+                launched - Duration::from_secs(10),
+                false
+            ),
             None
         );
         assert_eq!(
-            watch.relaunched(&instances(&[]), launched + Duration::seconds(1), false),
+            watch.relaunched(&instances(&[]), launched + Duration::from_secs(1), false),
             None
         );
         assert_eq!(
             watch.relaunched(
                 &instances(&[launched]),
-                launched + Duration::seconds(6),
+                launched + Duration::from_secs(6),
                 false
             ),
             Some(launched)
@@ -4801,9 +4810,9 @@ mod tests {
 
     #[test]
     fn a_tab_offered_by_a_new_instance_brings_its_relaunch_forward() {
-        let now = Utc::now().naive_utc();
-        let old = now - Duration::hours(2);
-        let launched = now - Duration::seconds(1);
+        let now = Timestamp::now();
+        let old = now - Duration::from_hours(2);
+        let launched = now - Duration::from_secs(1);
         let mut watch = TerminalWatch::default();
         assert_eq!(watch.relaunched(&instances(&[old]), old, true), None);
         assert_eq!(
@@ -4813,8 +4822,8 @@ mod tests {
         assert_eq!(watch.relaunched(&instances(&[launched]), now, true), None);
     }
 
-    fn identity(time: chrono::NaiveDateTime) -> String {
-        time.format("%a %b %d %H:%M:%S %Y").to_string()
+    fn identity(time: jiff::Timestamp) -> String {
+        time.strftime("%a %b %d %H:%M:%S %Y").to_string()
     }
 
     #[test]
@@ -4822,7 +4831,8 @@ mod tests {
         let processes = ProcessSnapshot::capture().unwrap();
         let owner = i32::try_from(std::process::id()).unwrap();
         let old_tab_started = process::process_start_identity(owner).unwrap();
-        let returned_at = process::parse_identity(&old_tab_started).unwrap() + Duration::seconds(1);
+        let returned_at =
+            process::parse_identity(&old_tab_started).unwrap() + Duration::from_secs(1);
         let mut watch = TerminalWatch {
             current: Some(returned_at),
             returned: Some(ReturnedTerminal {
@@ -4835,7 +4845,7 @@ mod tests {
         assert!(!watch.unattempted_victims(std::slice::from_ref(&victim), &processes));
         victim.shell_pid = Some(i32::MAX);
         let mut opened_by_the_new_instance =
-            ended_session(i32::MAX, &identity(returned_at + Duration::seconds(30)));
+            ended_session(i32::MAX, &identity(returned_at + Duration::from_secs(30)));
         opened_by_the_new_instance.session_id = "new-tab".to_string();
         opened_by_the_new_instance.mark_recoverable();
         assert!(!watch.unattempted_victims(

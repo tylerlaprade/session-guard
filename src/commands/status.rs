@@ -3,7 +3,7 @@ use crate::paths;
 use crate::process;
 use crate::sessions::{self, SessionState};
 use anyhow::Result;
-use chrono::Utc;
+use jiff::Timestamp;
 
 const GREEN: &str = "\x1b[32m";
 const RED: &str = "\x1b[31m";
@@ -85,8 +85,8 @@ fn truncate(value: &str, max: usize) -> String {
     truncated
 }
 
-fn age(registered_at: chrono::DateTime<Utc>) -> String {
-    let seconds = (Utc::now() - registered_at).num_seconds().max(0);
+fn age(registered_at: jiff::Timestamp) -> String {
+    let seconds = (Timestamp::now() - registered_at).as_secs().max(0);
     if seconds < 60 {
         return format!("{seconds}s");
     }

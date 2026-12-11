@@ -135,7 +135,7 @@ fn clean_quits_stay_retired_after_reboot_while_witnessed_crashes_remain_recovera
         let prior_restores = fixture.log().matches("Restored 0 sessions").count();
         fs::write(
             fixture.config().join("daemon-heartbeat"),
-            serde_json::json!({"timestamp": chrono::Utc::now(), "boot_id": "previous-boot"})
+            serde_json::json!({"timestamp": jiff::Timestamp::now(), "boot_id": "previous-boot"})
                 .to_string(),
         )
         .unwrap();

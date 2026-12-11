@@ -138,9 +138,7 @@ pub fn discover_editors(
             let command = crate::process::process_arguments(process.pid)?;
             let directory = crate::process::process_directory(process.pid)?;
             let started = crate::process::process_start_identity(process.pid).ok()?;
-            let started = crate::process::parse_identity(&started)?
-                .and_utc()
-                .timestamp();
+            let started = crate::process::parse_identity(&started)?.as_second();
             let mut record = SessionRecord::new(
                 Tool::editor(),
                 format!("{}-{}-{started}", executable_name(process), process.pid),

@@ -16,7 +16,6 @@ use crate::paths;
 use crate::process::{self, ProcessIdentityStatus};
 use crate::screen::{self, Unlocks};
 use anyhow::{Context, Result};
-use chrono::Timelike;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
@@ -54,11 +53,11 @@ const WAIT_INTERVAL: Duration = Duration::from_millis(500);
 // A stream can die a moment before its follower sees the end of it, so a
 // resumed read starts this far before the old follower stopped. Reading part
 // of what it already read again changes nothing.
-const RESUME_OVERLAP: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
+const RESUME_OVERLAP: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
 // A launch's stream counts the agent's requests still open when it starts
 // from this far back in the stored log. The slowest answer measured took 1.3
 // seconds; a request open for longer than this would be missed.
-const OPEN_REQUESTS_LOOKBACK: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
+const OPEN_REQUESTS_LOOKBACK: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lockout {
@@ -118,7 +117,8 @@ struct Record {
     /// daemon reads the stored log from here instead of from the terminal's
     /// launch.
     #[serde(default)]
-    followed_until: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(deserialize_with = "crate::timestamps::stored_optional")]
+    followed_until: Option<jiff::Timestamp>,
     /// Instances `AppKit` has reported on; its word on them is final.
     #[serde(default)]
     reported: BTreeSet<Instance>,
@@ -201,9 +201,21 @@ impl Record {
 
     /// Since when a new watcher still has to read the stored log for
     /// `instance`, picking it up where this stopped one left off.
-    fn resume(&self, instance: &Instance) -> Option<chrono::DateTime<chrono::Utc>> {
+    fn resume(&self, instance: &Instance) -> Option<jiff::Timestamp> {
         let until = self.followed_until?;
-        (self.engaged.contains(instance) || self.covers(instance)).then_some(until - RESUME_OVERLAP)
+        if self.engaged.contains(instance) || self.covers(instance) {
+            match until.checked_sub(RESUME_OVERLAP) {
+                Ok(from) => Some(from),
+                Err(error) => {
+                    eprintln!(
+                        "cannot determine the stored log cursor; reading from the terminal's start: {error}"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        }
     }
 
     /// Takes over what a stopped watcher knew about `instance`.
@@ -248,7 +260,8 @@ fn started_no_earlier(process: &Instance, than: &Instance) -> bool {
 struct Launch {
     by: Instance,
     /// Taken just before the launch; an instance started earlier is not it.
-    at: chrono::DateTime<chrono::Utc>,
+    #[serde(deserialize_with = "crate::timestamps::stored")]
+    at: jiff::Timestamp,
     outcome: Outcome,
     /// The debug-level stream watching the launch, while it runs.
     #[serde(default)]
@@ -271,7 +284,13 @@ impl Launch {
 
     fn started(&self, instance: &Instance) -> bool {
         process::parse_identity(&instance.started).is_some_and(|started| {
-            started >= self.at.naive_utc().with_nanosecond(0).unwrap_or_default()
+            self.at
+                .round(
+                    jiff::TimestampRound::new()
+                        .smallest(jiff::Unit::Second)
+                        .mode(jiff::RoundMode::Floor),
+                )
+                .is_ok_and(|at| started >= at)
         })
     }
 
@@ -507,19 +526,30 @@ pub struct Watcher {
 impl Watcher {
     pub fn start(terminal: TerminalKind) -> Result<Self> {
         let path = paths::lockout_state()?;
-        let previous = read_json::<Record>(&path).ok().flatten();
+        let mut command = Command::new("log");
+        command.args([
+            "stream",
+            "--style",
+            "ndjson",
+            "--predicate",
+            &predicate(terminal),
+        ]);
+        Self::start_at(terminal, path, &paths::lockout_launch()?, command)
+    }
+
+    fn start_at(
+        terminal: TerminalKind,
+        path: std::path::PathBuf,
+        launch_path: &Path,
+        mut command: Command,
+    ) -> Result<Self> {
+        let previous = read_json::<Record>(&path)?;
+        let previous_launch = read_json::<Launch>(launch_path)?;
         if let Some(previous) = &previous {
             stop_orphaned_stream(previous);
         }
-        stop_orphaned_launch_stream(&paths::lockout_launch()?);
-        let mut stream = Command::new("log")
-            .args([
-                "stream",
-                "--style",
-                "ndjson",
-                "--predicate",
-                &predicate(terminal),
-            ])
+        stop_orphaned_launch_stream(previous_launch.as_ref());
+        let mut stream = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -554,7 +584,7 @@ impl Watcher {
                     &reading,
                 );
                 if record.seed != Seed::Reading {
-                    record.followed_until = Some(chrono::Utc::now());
+                    record.followed_until = Some(jiff::Timestamp::now());
                 }
                 write_json(&path, &record)?;
                 result
@@ -1040,19 +1070,19 @@ impl Answers {
 fn read_stored(
     terminal: TerminalKind,
     instance: &Instance,
-    from: Option<chrono::DateTime<chrono::Utc>>,
+    from: Option<jiff::Timestamp>,
     reading: &Mutex<Option<Child>>,
 ) -> Result<String> {
     let launched = process::parse_identity(&instance.started)
         .with_context(|| format!("unreadable start time for pid {}", instance.pid))?;
-    let started = from.map_or(launched, |from| from.naive_utc().max(launched));
+    let started = from.map_or(launched, |from| from.max(launched));
     let mut child = Command::new("log")
         .args([
             "show",
             "--style",
             "ndjson",
             "--start",
-            &started.format("%Y-%m-%d %H:%M:%S+0000").to_string(),
+            &started.strftime("%Y-%m-%d %H:%M:%S+0000").to_string(),
             "--predicate",
             &predicate(terminal),
         ])
@@ -1089,16 +1119,7 @@ pub fn launch(
     report: impl FnOnce(String) + Send + 'static,
 ) -> Result<JoinHandle<()>> {
     let path = paths::lockout_launch()?;
-    stop_orphaned_launch_stream(&path);
-    let by = Instance::of(i32::try_from(std::process::id())?)?;
-    let at = chrono::Utc::now();
-    let pending = Launch {
-        by,
-        at,
-        outcome: Outcome::Pending,
-        stream: None,
-    };
-    write_json(&path, &pending)?;
+    let pending = prepare_launch(&path)?;
     Ok(thread::spawn(move || {
         let watching = |stream| {
             write_json(
@@ -1126,15 +1147,30 @@ pub fn launch(
     }))
 }
 
+fn prepare_launch(path: &Path) -> Result<Launch> {
+    let previous = read_json::<Launch>(path)?;
+    stop_orphaned_launch_stream(previous.as_ref());
+    let by = Instance::of(i32::try_from(std::process::id())?)?;
+    let at = jiff::Timestamp::now();
+    let pending = Launch {
+        by,
+        at,
+        outcome: Outcome::Pending,
+        stream: None,
+    };
+    write_json(path, &pending)?;
+    Ok(pending)
+}
+
 // A launch watched by a process killed outright leaves its debug-level
 // stream running, and logging at debug level costs the whole Mac.
-fn stop_orphaned_launch_stream(path: &Path) {
-    if let Ok(Some(Launch {
+fn stop_orphaned_launch_stream(previous: Option<&Launch>) {
+    if let Some(Launch {
         by,
         outcome: Outcome::Pending,
         stream: Some(stream),
         ..
-    })) = read_json::<Launch>(path)
+    }) = previous
         && !by.is_running()
         && stream.is_running()
     {
@@ -1184,7 +1220,7 @@ fn launch_watched(
             // `log` prints its banner once the stream is live, so a launch
             // after it cannot slip by.
             read_line(&mut stream)?;
-            let live = chrono::Utc::now();
+            let live = jiff::Timestamp::now();
             // A terminal that started before the stream was live was heard of
             // before it, and launching it only brings it forward; the
             // daemon's stream follows it from its check-in instead.
@@ -1235,11 +1271,10 @@ fn launch_watched(
 
 /// How many of the agent's requests were still unanswered at `live`, read
 /// from the stored log.
-fn open_requests(live: chrono::DateTime<chrono::Utc>) -> Result<usize> {
+fn open_requests(live: jiff::Timestamp) -> Result<usize> {
     // `log show` takes whole seconds only, so it reads up to the second after
     // `live` and leaves out what came later, which the stream delivers.
-    let second =
-        |at: chrono::DateTime<chrono::Utc>| at.format("%Y-%m-%d %H:%M:%S+0000").to_string();
+    let second = |at: jiff::Timestamp| at.strftime("%Y-%m-%d %H:%M:%S+0000").to_string();
     let output = Command::new("log")
         .args([
             "show",
@@ -1248,7 +1283,7 @@ fn open_requests(live: chrono::DateTime<chrono::Utc>) -> Result<usize> {
             "--start",
             &second(live - OPEN_REQUESTS_LOOKBACK),
             "--end",
-            &second(live + chrono::TimeDelta::seconds(1)),
+            &second(live + jiff::SignedDuration::from_secs(1)),
             "--predicate",
             &agent_clause(""),
         ])
@@ -1271,16 +1306,12 @@ fn open_requests(live: chrono::DateTime<chrono::Utc>) -> Result<usize> {
     Ok(open.launches)
 }
 
-fn logged_at(line: &serde_json::Value) -> Result<chrono::DateTime<chrono::Utc>> {
+fn logged_at(line: &serde_json::Value) -> Result<jiff::Timestamp> {
     let logged = line
         .get("timestamp")
         .and_then(serde_json::Value::as_str)
         .context("log line has no time")?;
-    Ok(
-        chrono::DateTime::parse_from_str(logged, "%Y-%m-%d %H:%M:%S%.f%z")
-            .with_context(|| format!("unreadable log time '{logged}'"))?
-            .to_utc(),
-    )
+    crate::timestamps::native_log(logged).with_context(|| format!("unreadable log time '{logged}'"))
 }
 
 fn launched(terminal: TerminalKind) -> Result<Instance> {
@@ -1369,6 +1400,194 @@ pub fn run(wait: bool) -> ! {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    struct FixtureProcess {
+        child: Child,
+        output: BufReader<std::process::ChildStdout>,
+    }
+
+    impl FixtureProcess {
+        fn new() -> Self {
+            let mut child = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "printf 'ready\\n'; while IFS= read -r line; do printf '%s\\n' \"$line\"; done",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut output = BufReader::new(child.stdout.take().unwrap());
+            let mut ready = String::new();
+            output.read_line(&mut ready).unwrap();
+            assert_eq!(ready, "ready\n");
+            Self { child, output }
+        }
+
+        fn instance(&self) -> Instance {
+            Instance::of(i32::try_from(self.child.id()).unwrap()).unwrap()
+        }
+
+        fn check_alive(&mut self) {
+            use std::io::Write;
+            let input = self.child.stdin.as_mut().unwrap();
+            input.write_all(b"check\n").unwrap();
+            input.flush().unwrap();
+            let mut reply = String::new();
+            self.output.read_line(&mut reply).unwrap();
+            assert_eq!(reply, "check\n");
+        }
+    }
+
+    impl Drop for FixtureProcess {
+        fn drop(&mut self) {
+            drop(self.child.stdin.take());
+            let _ = self.child.wait();
+        }
+    }
+
+    fn refused_spawn_command(effect: &File) -> Command {
+        let descriptor = effect.as_raw_fd();
+        let mut command = Command::new("/bin/true");
+        unsafe {
+            command.pre_exec(move || {
+                let written = libc::write(descriptor, b"x".as_ptr().cast(), 1);
+                if written != 1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            });
+        }
+        command
+    }
+
+    #[test]
+    fn watcher_writer_preserves_unsupported_state_before_spawn_or_orphan_signals() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lockout.json");
+        let launch_path = directory.path().join("lockout-launch.json");
+        let effect_path = directory.path().join("spawn-effects");
+        let effect = File::create(&effect_path).unwrap();
+        let mut orphan = FixtureProcess::new();
+        let mut previous = record(Seed::Reading, &[]);
+        previous.watcher = orphan.instance();
+        let mut previous_launch = launch(Outcome::Pending);
+        previous_launch.stream = Some(orphan.instance());
+
+        for value in ["2016-12-31T23:59:60Z", "+010000-01-01T00:00:00Z"] {
+            for bad_record in [false, true] {
+                let mut stored_record = serde_json::to_value(&previous).unwrap();
+                let mut stored_launch = serde_json::to_value(&previous_launch).unwrap();
+                if bad_record {
+                    stored_record["followed_until"] = json!(value);
+                } else {
+                    stored_launch["at"] = json!(value);
+                }
+                let raw_record = serde_json::to_vec(&stored_record).unwrap();
+                let raw_launch = serde_json::to_vec(&stored_launch).unwrap();
+                fs::write(&path, &raw_record).unwrap();
+                fs::write(&launch_path, &raw_launch).unwrap();
+                assert!(
+                    Watcher::start_at(
+                        TerminalKind::Rex,
+                        path.clone(),
+                        &launch_path,
+                        refused_spawn_command(&effect),
+                    )
+                    .is_err()
+                );
+                assert_eq!(fs::read(&path).unwrap(), raw_record);
+                assert_eq!(fs::read(&launch_path).unwrap(), raw_launch);
+                assert_eq!(effect.metadata().unwrap().len(), 0);
+                orphan.check_alive();
+            }
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(
+            Watcher::start_at(
+                TerminalKind::Rex,
+                path.clone(),
+                &launch_path,
+                refused_spawn_command(&effect),
+            )
+            .is_err()
+        );
+        assert!(path.is_dir());
+        assert_eq!(effect.metadata().unwrap().len(), 0);
+        orphan.check_alive();
+
+        fs::remove_dir(&path).unwrap();
+        fs::remove_file(&launch_path).unwrap();
+        fs::write(&path, serde_json::to_vec(&previous).unwrap()).unwrap();
+        fs::create_dir(&launch_path).unwrap();
+        assert!(
+            Watcher::start_at(
+                TerminalKind::Rex,
+                path.clone(),
+                &launch_path,
+                refused_spawn_command(&effect),
+            )
+            .is_err()
+        );
+        assert!(launch_path.is_dir());
+        assert_eq!(effect.metadata().unwrap().len(), 0);
+        orphan.check_alive();
+
+        fs::remove_dir(&launch_path).unwrap();
+        let mut supported = record(Seed::Reading, &[]);
+        supported.followed_until =
+            Some(crate::timestamps::rfc3339("2026-12-10T12:34:56.123456Z").unwrap());
+        fs::write(&path, serde_json::to_vec(&supported).unwrap()).unwrap();
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        let watcher =
+            Watcher::start_at(TerminalKind::Rex, path.clone(), &launch_path, command).unwrap();
+        let written = read_json::<Record>(&path).unwrap().unwrap();
+        assert_eq!(written.seed, Seed::Reading);
+        assert_eq!(
+            written.watcher.pid,
+            i32::try_from(watcher.stream.id()).unwrap()
+        );
+        watcher.stop().unwrap();
+    }
+
+    #[test]
+    fn launch_writer_preserves_unsupported_state_before_orphan_signal_or_pending_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lockout-launch.json");
+        let mut orphan = FixtureProcess::new();
+        let mut previous = launch(Outcome::Pending);
+        previous.stream = Some(orphan.instance());
+        for value in ["2016-12-31T23:59:60Z", "+010000-01-01T00:00:00Z"] {
+            let mut stored = serde_json::to_value(&previous).unwrap();
+            stored["at"] = json!(value);
+            let raw = serde_json::to_vec(&stored).unwrap();
+            fs::write(&path, &raw).unwrap();
+            assert!(prepare_launch(&path).is_err());
+            assert_eq!(fs::read(&path).unwrap(), raw);
+            orphan.check_alive();
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(prepare_launch(&path).is_err());
+        assert!(path.is_dir());
+        orphan.check_alive();
+
+        fs::remove_dir(&path).unwrap();
+        let mut supported = launch(Outcome::Failed("fixture".into()));
+        supported.at = crate::timestamps::rfc3339("2026-12-10T12:34:56.123456Z").unwrap();
+        fs::write(&path, serde_json::to_vec(&supported).unwrap()).unwrap();
+        let pending = prepare_launch(&path).unwrap();
+        assert_eq!(pending.outcome, Outcome::Pending);
+        assert_eq!(pending.by.pid, i32::try_from(std::process::id()).unwrap());
+        assert_eq!(read_json::<Launch>(&path).unwrap().unwrap(), pending);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(prepare_launch(&path).unwrap().outcome, Outcome::Pending);
+    }
 
     fn instance(pid: i32, started: &str) -> Instance {
         Instance {
@@ -1393,9 +1612,7 @@ mod tests {
     fn launch(outcome: Outcome) -> Launch {
         Launch {
             by: instance(12, "Sun Oct 18 11:30:00 2026"),
-            at: process::parse_identity("Sun Oct 18 11:39:50 2026")
-                .unwrap()
-                .and_utc(),
+            at: process::parse_identity("Sun Oct 18 11:39:50 2026").unwrap(),
             outcome,
             stream: None,
         }
@@ -1888,7 +2105,10 @@ mod tests {
     fn log_times_are_read_with_their_offset() {
         let line = json!({"timestamp": "2026-10-27 13:55:16.685569+0545"});
         assert_eq!(
-            logged_at(&line).unwrap().to_rfc3339(),
+            logged_at(&line)
+                .unwrap()
+                .display_with_offset(jiff::tz::Offset::UTC)
+                .to_string(),
             "2026-10-27T08:10:16.685569+00:00"
         );
     }
@@ -1903,9 +2123,14 @@ mod tests {
             ),
         ] {
             let parsed = logged_at(&json!({"timestamp": wire})).unwrap();
-            assert_eq!(parsed.to_rfc3339(), canonical);
             assert_eq!(
-                parsed.format("%Y-%m-%d %H:%M:%S+0000").to_string(),
+                parsed
+                    .display_with_offset(jiff::tz::Offset::UTC)
+                    .to_string(),
+                canonical
+            );
+            assert_eq!(
+                parsed.strftime("%Y-%m-%d %H:%M:%S+0000").to_string(),
                 "2026-12-10 12:34:56+0000"
             );
         }
@@ -1981,7 +2206,7 @@ mod tests {
 
     #[test]
     fn a_new_watcher_resumes_where_a_stopped_one_left_off() {
-        let until = chrono::Utc::now();
+        let until = jiff::Timestamp::now();
         let seeded = instance(627, EARLIER);
         let launched_later = instance(700, LATER);
         let mut stopped = record(
@@ -2007,10 +2232,24 @@ mod tests {
     }
 
     #[test]
+    fn an_unrepresentable_log_overlap_keeps_the_cursor_and_reads_from_terminal_start() {
+        let terminal = instance(627, EARLIER);
+        let mut stopped = record(
+            Seed::Read {
+                terminal: Some(terminal.clone()),
+            },
+            std::slice::from_ref(&terminal),
+        );
+        stopped.followed_until = Some(jiff::Timestamp::MIN);
+        assert_eq!(stopped.resume(&terminal), None);
+        assert_eq!(stopped.followed_until, Some(jiff::Timestamp::MIN));
+    }
+
+    #[test]
     fn a_watcher_that_never_finished_reading_cannot_be_resumed() {
         let terminal = instance(627, EARLIER);
         let mut unread = record(Seed::Reading, &[]);
-        unread.followed_until = Some(chrono::Utc::now());
+        unread.followed_until = Some(jiff::Timestamp::now());
         assert_eq!(unread.resume(&terminal), None);
         let crashed = record(
             Seed::Read {

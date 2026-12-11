@@ -15,6 +15,7 @@ mod process;
 mod scan;
 mod screen;
 mod sessions;
+mod timestamps;
 mod transcripts;
 mod workspaces;
 

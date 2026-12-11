@@ -3,7 +3,7 @@ use crate::harness::{Discovery, SessionMetadata};
 use crate::paths;
 use crate::sessions::{DEFAULT_RECOVERABLE_DAYS, SessionRecord};
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration as Duration, Timestamp};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -249,17 +249,18 @@ pub(crate) fn read_grok_summary(path: &Path) -> Result<Option<SessionMetadata>> 
         .pointer("/info/cwd")
         .and_then(Value::as_str)
         .map(PathBuf::from);
-    let timestamp = value
-        .get("updated_at")
-        .or_else(|| value.get("created_at"))
-        .and_then(Value::as_str)
-        .and_then(parse_timestamp)
-        .or_else(|| file_modified_at(path).ok());
+    let timestamp = match value.get("updated_at").or_else(|| value.get("created_at")) {
+        Some(value) => crate::timestamps::rfc3339(
+            value
+                .as_str()
+                .context("Grok summary timestamp is not a string")?,
+        )
+        .context("unsupported Grok summary timestamp; preserving its unknown recovery time")?,
+        None => file_modified_at(path)?,
+    };
 
-    Ok(match (session_id, directory, timestamp) {
-        (Some(session_id), Some(directory), Some(timestamp)) => {
-            Some((session_id, directory, timestamp))
-        }
+    Ok(match (session_id, directory) {
+        (Some(session_id), Some(directory)) => Some((session_id, directory, timestamp)),
         _ => None,
     })
 }
@@ -362,8 +363,8 @@ fn collect_jsonl_files(dir: &Path, files: &mut Vec<PathBuf>) {
 
 fn is_recent(path: &Path) -> Result<bool> {
     let modified = fs::metadata(path)?.modified()?;
-    let modified = DateTime::<Utc>::from(modified);
-    Ok(modified >= Utc::now() - Duration::days(DEFAULT_RECOVERABLE_DAYS))
+    let modified = Timestamp::try_from(modified)?;
+    Ok(modified >= Timestamp::now() - Duration::from_hours(DEFAULT_RECOVERABLE_DAYS * 24))
 }
 
 pub fn read_metadata(path: &Path, tool: Tool) -> Result<Option<SessionMetadata>> {
@@ -479,14 +480,12 @@ fn json_string<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| value.get(*key)?.as_str())
 }
 
-fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|timestamp| timestamp.with_timezone(&Utc))
+fn parse_timestamp(value: &str) -> Option<Timestamp> {
+    crate::timestamps::rfc3339(value).ok()
 }
 
-fn file_modified_at(path: &Path) -> Result<DateTime<Utc>> {
-    Ok(DateTime::<Utc>::from(fs::metadata(path)?.modified()?))
+fn file_modified_at(path: &Path) -> Result<Timestamp> {
+    Ok(Timestamp::try_from(fs::metadata(path)?.modified()?)?)
 }
 
 #[cfg(test)]
@@ -494,6 +493,57 @@ mod tests {
     use super::*;
     use std::fs::OpenOptions;
     use std::io::Write;
+
+    #[test]
+    fn grok_summary_discovery_never_substitutes_mtime_for_an_unsupported_present_date() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("workspace/session");
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("summary.json");
+        for value in [
+            "2000-01-01T00:00:00.0000000000Z",
+            "2016-12-31T23:59:60Z",
+            "+010000-01-01T00:00:00Z",
+        ] {
+            let raw = serde_json::to_vec(&serde_json::json!({
+                "info":{"id":"session","cwd":"/work"},"updated_at":value
+            }))
+            .unwrap();
+            fs::write(&path, &raw).unwrap();
+            assert!(read_grok_summary(&path).is_err());
+            let mut sessions = Vec::new();
+            discover_summary_dirs(
+                root.path(),
+                crate::tool("grok"),
+                "summary.json",
+                read_grok_summary,
+                &mut sessions,
+            );
+            assert_eq!(sessions, Vec::new());
+            assert_eq!(fs::read(&path).unwrap(), raw);
+        }
+        fs::write(
+            &path,
+            br#"{"info":{"id":"session","cwd":"/work"},"updated_at":"2000-01-01T00:00:00.123456Z"}"#,
+        )
+        .unwrap();
+        let expected = crate::timestamps::rfc3339("2000-01-01T00:00:00.123456Z").unwrap();
+        assert_eq!(read_grok_summary(&path).unwrap().unwrap().2, expected);
+        let mut sessions = Vec::new();
+        discover_summary_dirs(
+            root.path(),
+            crate::tool("grok"),
+            "summary.json",
+            read_grok_summary,
+            &mut sessions,
+        );
+        assert_eq!(sessions[0].registered_at, expected);
+        assert_eq!(sessions[0].dead_at, Some(expected));
+
+        fs::write(&path, br#"{"info":{"id":"session","cwd":"/work"}}"#).unwrap();
+        let modified = file_modified_at(&path).unwrap();
+        assert_eq!(read_grok_summary(&path).unwrap().unwrap().2, modified);
+    }
 
     #[test]
     fn transcript_timestamp_grammar_keeps_seconds_and_offsets_explicit() {
@@ -504,7 +554,10 @@ mod tests {
             "2026-12-10T07:34:56-05:00",
         ] {
             assert_eq!(
-                parse_timestamp(wire).unwrap().to_rfc3339(),
+                parse_timestamp(wire)
+                    .unwrap()
+                    .display_with_offset(jiff::tz::Offset::UTC)
+                    .to_string(),
                 "2026-12-10T12:34:56+00:00"
             );
         }
@@ -808,6 +861,9 @@ mod tests {
         let (id, cwd, timestamp) = read_grok_summary(&path).unwrap().unwrap();
         assert_eq!(id, "019f486e-061f-7343-b53e-f487a0f30e85");
         assert_eq!(cwd, PathBuf::from("/tmp/project"));
-        assert_eq!(timestamp.to_rfc3339(), "2026-07-10T00:02:58.951370+00:00");
+        assert_eq!(
+            timestamp,
+            "2026-07-10T00:02:58.951370Z".parse::<Timestamp>().unwrap()
+        );
     }
 }

@@ -1,6 +1,6 @@
 mod common;
 
-use chrono::{Duration as Age, Utc};
+use jiff::{SignedDuration as Age, Timestamp};
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -130,8 +130,8 @@ fn run_startup(
     fs::create_dir(&bin).unwrap();
     // The tool a restore types into the tab: a process named like it, parked.
     fs::copy(common::example("alacritty"), bin.join(tool)).unwrap();
-    let now = Utc::now();
-    let idle_since = now - Age::days(3);
+    let now = Timestamp::now();
+    let idle_since = now - Age::from_hours(72);
     let session = "7a248d2c-865f-4829-af1b-2bee5f0c2b48";
     let transcript_path = home
         .join(".claude/projects/project")
@@ -359,7 +359,7 @@ fn a_session_already_running_is_owned_and_a_restore_that_never_came_up_is_report
             .spawn()
             .unwrap(),
     );
-    let idle_since = Utc::now() - Age::days(3);
+    let idle_since = Timestamp::now() - Age::from_hours(72);
     let record = |session: &str| {
         json!({
             "session_id": session, "tool": "codex", "pid": 2_147_483_647,
@@ -376,7 +376,7 @@ fn a_session_already_running_is_owned_and_a_restore_that_never_came_up_is_report
     .unwrap();
     fs::write(
         config.join("daemon-heartbeat"),
-        json!({"timestamp": Utc::now(), "boot_id": "previous-boot"}).to_string(),
+        json!({"timestamp": Timestamp::now(), "boot_id": "previous-boot"}).to_string(),
     )
     .unwrap();
     let _one_terminal = ONE_TERMINAL
@@ -503,7 +503,7 @@ fn rex_confirms_each_tool_in_the_tab_it_was_typed_into_however_long_its_wait_cam
     fs::copy(common::example("alacritty"), parked.join("codex")).unwrap();
     let never_came_up = "2c6d8e1f-3b4a-4f5e-9d0c-1a2b3c4d5e6f";
     let came_up_at_once = "8e7d6c5b-4a39-4281-b7c6-d5e4f3a2b1c0";
-    let idle_since = Utc::now() - Age::days(3);
+    let idle_since = Timestamp::now() - Age::from_hours(72);
     let record = |session: &str, tool: &str, block: &str| {
         json!({
             "session_id": session, "tool": tool, "pid": 2_147_483_647,
@@ -525,7 +525,7 @@ fn rex_confirms_each_tool_in_the_tab_it_was_typed_into_however_long_its_wait_cam
     .unwrap();
     fs::write(
         config.join("daemon-heartbeat"),
-        json!({"timestamp": Utc::now(), "boot_id": "previous-boot"}).to_string(),
+        json!({"timestamp": Timestamp::now(), "boot_id": "previous-boot"}).to_string(),
     )
     .unwrap();
     let _daemon = Daemon {
