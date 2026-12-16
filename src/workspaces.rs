@@ -4,10 +4,9 @@
 //! folder that is gone; cw makes the workspace again where it was, and the
 //! session resumes in it.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// cw waits for cargo's build lock while it clones a build folder, which can
 /// outlast this; stopping it there is safe, and its next run finishes the job.
@@ -60,7 +59,7 @@ fn restore(cw: &Path, folder: &Path, limit: Duration) -> Result<(), Failure> {
         "/opt/homebrew/bin:{}",
         std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
     );
-    let mut child = Command::new(cw)
+    let child = Command::new(cw)
         .arg("restore")
         .arg(folder)
         .env("PATH", path)
@@ -69,32 +68,25 @@ fn restore(cw: &Path, folder: &Path, limit: Duration) -> Result<(), Failure> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| Failure::Refused(format!("could not start cw: {error}")))?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => {
-                let mut stderr = String::new();
-                if let Some(mut pipe) = child.stderr.take() {
-                    let _ = pipe.read_to_string(&mut stderr);
-                }
-                return Err(Failure::Refused(format!("{status}: {}", stderr.trim())));
-            }
-            Ok(None) if started.elapsed() > limit => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(Failure::TimedOut);
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(error) => return Err(Failure::Refused(error.to_string())),
-        }
+    let output = crate::process::capture_output(child, limit)
+        .map_err(|error| Failure::Refused(error.to_string()))?
+        .ok_or(Failure::TimedOut)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8(output.stderr).unwrap_or_default();
+        return Err(Failure::Refused(format!(
+            "{}: {}",
+            output.status,
+            stderr.trim()
+        )));
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
 
     fn stand_in(dir: &Path, script: &str) -> PathBuf {
         let cw = dir.join("cw");
@@ -142,6 +134,23 @@ esac"#,
             Rebuild::Retry
         );
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn cw_can_report_a_refusal_larger_than_the_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let cw = stand_in(
+            dir.path(),
+            r"head -c 1048576 /dev/zero | tr '\000' x >&2
+printf 'workspace unavailable\n' >&2
+exit 1",
+        );
+        let Rebuild::NotRebuilt(refusals) =
+            rebuild_within(&cw, &[dir.path().join("w")], Duration::from_secs(3))
+        else {
+            panic!("cw did not return its refusal");
+        };
+        assert!(refusals[0].ends_with(&format!("{}workspace unavailable", "x".repeat(1_048_576))));
     }
 
     #[test]

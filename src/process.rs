@@ -1,6 +1,75 @@
 use crate::Tool;
 use anyhow::{Context, Result};
-use std::process::Command;
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::process::{Child, Command, Output};
+use std::time::{Duration, Instant};
+
+pub fn capture_output(mut child: Child, timeout: Duration) -> io::Result<Option<Output>> {
+    let output = read_output(&mut child, timeout);
+    if !matches!(output, Ok(Some(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    output
+}
+
+fn read_output(child: &mut Child, timeout: Duration) -> io::Result<Option<Output>> {
+    let start = Instant::now();
+    let mut pipes = [
+        child.stdout.take().map(OwnedFd::from).map(File::from),
+        child.stderr.take().map(OwnedFd::from).map(File::from),
+    ];
+    let mut ready: [_; 2] = std::array::from_fn(|index| libc::pollfd {
+        fd: pipes[index].as_ref().map_or(-1, AsRawFd::as_raw_fd),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        if let Some(status) = child.try_wait()?
+            && ready.iter().all(|pipe| pipe.fd < 0)
+        {
+            return Ok(Some(Output {
+                status,
+                stdout,
+                stderr,
+            }));
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        let poll_ms = i32::try_from(remaining.as_millis())
+            .unwrap_or(i32::MAX)
+            .clamp(1, 50);
+        if unsafe { libc::poll(ready.as_mut_ptr(), 2, poll_ms) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        for ((descriptor, pipe), output) in ready
+            .iter_mut()
+            .zip(&mut pipes)
+            .zip([&mut stdout, &mut stderr])
+        {
+            let Some(pipe) = pipe.as_mut().filter(|_| descriptor.revents != 0) else {
+                continue;
+            };
+            match pipe.read(&mut buffer) {
+                Ok(0) => descriptor.fd = -1,
+                Ok(read) => output.extend_from_slice(&buffer[..read]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcInfo {

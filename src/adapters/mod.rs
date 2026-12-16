@@ -10,12 +10,9 @@ use crate::TerminalKind;
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::{self, Read};
-use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// Whether a tab the daemon opens takes the selection in its window. A
 /// restored tab does, so it can be watched opening; a spawned session's tab
@@ -245,80 +242,22 @@ pub fn run_capture_timeout(
     description: &str,
     timeout: Duration,
 ) -> Result<String> {
-    let mut child = command
+    let child = command
         .stdout(Stdio::piped())
         .spawn()
         .with_context(|| format!("failed to spawn for {description}"))?;
-    let output = wait_for_output(&mut child, description, timeout);
-    if output.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+    let Some(output) = crate::process::capture_output(child, timeout)
+        .with_context(|| format!("failed to capture output for {description}"))?
+    else {
+        anyhow::bail!("{description} timed out after {}s", timeout.as_secs());
+    };
+    if !output.status.success() {
+        anyhow::bail!("{description} failed with status {}", output.status);
     }
-    output
-}
-
-fn wait_for_output(child: &mut Child, description: &str, timeout: Duration) -> Result<String> {
-    let start = Instant::now();
-    let mut pipes = [
-        child.stdout.take().map(OwnedFd::from).map(File::from),
-        child.stderr.take().map(OwnedFd::from).map(File::from),
-    ];
-    let mut ready = std::array::from_fn::<_, 2, _>(|index| libc::pollfd {
-        fd: pipes[index].as_ref().map_or(-1, AsRawFd::as_raw_fd),
-        events: libc::POLLIN,
-        revents: 0,
-    });
-    let mut stdout = Vec::new();
-    let mut buffer = [0; 8192];
-    loop {
-        if let Some(status) = child
-            .try_wait()
-            .with_context(|| format!("failed to wait for {description}"))?
-            && ready.iter().all(|pipe| pipe.fd < 0)
-        {
-            if !status.success() {
-                anyhow::bail!("{description} failed with status {status}");
-            }
-            return Ok(String::from_utf8(stdout)
-                .unwrap_or_default()
-                .trim()
-                .to_owned());
-        }
-        let remaining = timeout.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            anyhow::bail!("{description} timed out after {}s", timeout.as_secs());
-        }
-        let poll_ms = i32::try_from(remaining.as_millis().clamp(1, 50))?;
-        if unsafe { libc::poll(ready.as_mut_ptr(), 2, poll_ms) } < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error).with_context(|| format!("failed to poll output for {description}"));
-        }
-        for ((descriptor, pipe), capture) in ready
-            .iter_mut()
-            .zip(&mut pipes)
-            .zip([Some(&mut stdout), None])
-        {
-            let Some(pipe) = pipe.as_mut().filter(|_| descriptor.revents != 0) else {
-                continue;
-            };
-            match pipe.read(&mut buffer) {
-                Ok(0) => descriptor.fd = -1,
-                Ok(read) => {
-                    if let Some(capture) = capture {
-                        capture.extend_from_slice(&buffer[..read]);
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("failed to read output for {description}"));
-                }
-            }
-        }
-    }
+    Ok(String::from_utf8(output.stdout)
+        .unwrap_or_default()
+        .trim()
+        .to_owned())
 }
 
 #[cfg(test)]
