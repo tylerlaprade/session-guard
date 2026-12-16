@@ -1,8 +1,9 @@
 mod common;
 
+use fs2::FileExt;
 use serde_json::{Value, json};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::process::{Child, Command};
@@ -201,6 +202,36 @@ impl Terminal {
             .join(".config/session-guard/fresh-tab.json")
     }
 
+    fn answer_offer(&self, answer: &Value) {
+        let offer_file = self.offer_file();
+        let lock_file = offer_file.with_extension("lock");
+        Self::wait_for(
+            "the tab's offer",
+            || {
+                let lock = match File::open(&lock_file) {
+                    Ok(lock) => lock,
+                    Err(error) if error.kind() == ErrorKind::NotFound => return false,
+                    Err(error) => panic!("failed to open the tab offer lock: {error}"),
+                };
+                match lock.try_lock_exclusive() {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => return false,
+                    Err(error) => panic!("failed to lock the tab offer: {error}"),
+                }
+                let contents = match fs::read(&offer_file) {
+                    Ok(contents) => contents,
+                    Err(error) if error.kind() == ErrorKind::NotFound => return false,
+                    Err(error) => panic!("failed to read the tab offer: {error}"),
+                };
+                let mut offer: Value = serde_json::from_slice(&contents).unwrap();
+                offer["answer"] = answer.clone();
+                fs::write(&offer_file, offer.to_string()).unwrap();
+                true
+            },
+            Duration::from_secs(5),
+        );
+    }
+
     fn wait_for(what: &str, done: impl Fn() -> bool, within: Duration) {
         let deadline = Instant::now() + within;
         while !done() {
@@ -257,21 +288,13 @@ fn helpers_do_not_inherit_another_terminals_pty() {
 fn a_filled_offer_runs_the_restore_in_the_fresh_tab() {
     let mut terminal = Terminal::prepare();
     terminal.open_tab(b"");
-    let offer_file = terminal.offer_file();
-    Terminal::wait_for(
-        "the tab's offer",
-        || offer_file.exists(),
-        Duration::from_secs(5),
-    );
-    let mut offer: Value = serde_json::from_slice(&fs::read(&offer_file).unwrap()).unwrap();
-    offer["answer"] = json!({"Launch": {
+    terminal.answer_offer(&json!({"Launch": {
         "directory": terminal.home.path(),
         "command": "claude --resume first-session",
-    }});
-    fs::write(&offer_file, offer.to_string()).unwrap();
+    }}));
     terminal.until("RESUMED:--resume first-session");
     assert!(!terminal.output.contains("FRESH_PROMPT>"));
-    assert!(!offer_file.exists());
+    assert!(!terminal.offer_file().exists());
     terminal
         .master
         .as_mut()
@@ -297,18 +320,10 @@ fn queued_input_keeps_the_tab_for_the_shell_even_without_a_newline() {
 fn a_declined_offer_gives_the_shell_its_prompt() {
     let mut terminal = Terminal::prepare();
     terminal.open_tab(b"");
-    let offer_file = terminal.offer_file();
-    Terminal::wait_for(
-        "the tab's offer",
-        || offer_file.exists(),
-        Duration::from_secs(5),
-    );
-    let mut offer: Value = serde_json::from_slice(&fs::read(&offer_file).unwrap()).unwrap();
-    offer["answer"] = json!("Decline");
-    fs::write(&offer_file, offer.to_string()).unwrap();
+    terminal.answer_offer(&json!("Decline"));
     terminal.until("FRESH_PROMPT>");
     assert!(!terminal.output.contains("RESUMED:"));
-    assert!(!offer_file.exists());
+    assert!(!terminal.offer_file().exists());
     assert_eq!(terminal.records()[0]["state"], "recoverable");
 }
 
