@@ -10,7 +10,12 @@ use crate::TerminalKind;
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Whether a tab the daemon opens takes the selection in its window. A
 /// restored tab does, so it can be watched opening; a spawned session's tab
@@ -205,12 +210,8 @@ pub fn shell_line(directory: &Path, command: &str) -> String {
     )
 }
 
-pub fn run_checked(mut command: std::process::Command, description: &str) -> Result<()> {
-    run_checked_timeout(
-        &mut command,
-        description,
-        std::time::Duration::from_secs(30),
-    )
+pub fn run_checked(mut command: Command, description: &str) -> Result<()> {
+    run_checked_timeout(&mut command, description, Duration::from_secs(30))
 }
 
 /// Launches a terminal by running its binary, and returns once the terminal's
@@ -232,56 +233,132 @@ pub fn launch_until_running(program: &str, is_running: impl Fn() -> bool) -> Res
 /// Run a process with a hard timeout so a stuck AppleScript/osascript cannot
 /// wedge the restore path (and the sessions-file lock) indefinitely.
 pub fn run_checked_timeout(
-    command: &mut std::process::Command,
+    command: &mut Command,
     description: &str,
-    timeout: std::time::Duration,
+    timeout: Duration,
 ) -> Result<()> {
     run_capture_timeout(command, description, timeout).map(|_| ())
 }
 
-/// Like `run_checked_timeout`, but returns trimmed stdout. Only for commands
-/// with small output (an `AppleScript` result): stdout is drained after exit,
-/// so output larger than the pipe buffer would deadlock the wait loop.
 pub fn run_capture_timeout(
-    command: &mut std::process::Command,
+    command: &mut Command,
     description: &str,
-    timeout: std::time::Duration,
+    timeout: Duration,
 ) -> Result<String> {
-    use std::io::Read;
-    use std::thread;
-    use std::time::{Duration, Instant};
-
-    command.stdout(std::process::Stdio::piped());
     let mut child = command
+        .stdout(Stdio::piped())
         .spawn()
         .with_context(|| format!("failed to spawn for {description}"))?;
+    let output = wait_for_output(&mut child, description, timeout);
+    if output.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    output
+}
+
+fn wait_for_output(child: &mut Child, description: &str, timeout: Duration) -> Result<String> {
     let start = Instant::now();
+    let mut pipes = [
+        child.stdout.take().map(OwnedFd::from).map(File::from),
+        child.stderr.take().map(OwnedFd::from).map(File::from),
+    ];
+    let mut ready = std::array::from_fn::<_, 2, _>(|index| libc::pollfd {
+        fd: pipes[index].as_ref().map_or(-1, AsRawFd::as_raw_fd),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    let mut stdout = Vec::new();
+    let mut buffer = [0; 8192];
     loop {
         if let Some(status) = child
             .try_wait()
             .with_context(|| format!("failed to wait for {description}"))?
+            && ready.iter().all(|pipe| pipe.fd < 0)
         {
-            let mut output = String::new();
-            if let Some(mut stdout) = child.stdout.take() {
-                let _ = stdout.read_to_string(&mut output);
-            }
             if !status.success() {
                 anyhow::bail!("{description} failed with status {status}");
             }
-            return Ok(output.trim().to_string());
+            return Ok(String::from_utf8(stdout)
+                .unwrap_or_default()
+                .trim()
+                .to_owned());
         }
-        if start.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
             anyhow::bail!("{description} timed out after {}s", timeout.as_secs());
         }
-        thread::sleep(Duration::from_millis(50));
+        let poll_ms = i32::try_from(remaining.as_millis().clamp(1, 50))?;
+        if unsafe { libc::poll(ready.as_mut_ptr(), 2, poll_ms) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error).with_context(|| format!("failed to poll output for {description}"));
+        }
+        for ((descriptor, pipe), capture) in ready
+            .iter_mut()
+            .zip(&mut pipes)
+            .zip([Some(&mut stdout), None])
+        {
+            let Some(pipe) = pipe.as_mut().filter(|_| descriptor.revents != 0) else {
+                continue;
+            };
+            match pipe.read(&mut buffer) {
+                Ok(0) => descriptor.fd = -1,
+                Ok(read) => {
+                    if let Some(capture) = capture {
+                        capture.extend_from_slice(&buffer[..read]);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("failed to read output for {description}"));
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_drains_both_pipes_while_the_command_runs() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "printf ' '; head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2; printf '\\n'",
+            ])
+            .stderr(Stdio::piped());
+        let output =
+            run_capture_timeout(&mut command, "large output", Duration::from_secs(3)).unwrap();
+        assert_eq!(output.len(), 1_048_576);
+        assert!(output.bytes().all(|byte| byte == 0));
+    }
+
+    #[test]
+    fn capture_times_out_when_the_command_keeps_running() {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("5");
+        let error =
+            run_capture_timeout(&mut command, "running command", Duration::from_millis(100))
+                .unwrap_err();
+        assert!(error.to_string().starts_with("running command timed out"));
+    }
+
+    #[test]
+    fn capture_times_out_when_a_descendant_keeps_the_pipes_open() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 1 &"]).stderr(Stdio::piped());
+        let error =
+            run_capture_timeout(&mut command, "inherited pipes", Duration::from_millis(100))
+                .unwrap_err();
+        assert!(error.to_string().starts_with("inherited pipes timed out"));
+    }
 
     #[test]
     fn a_restore_ranks_the_tab_in_view_first_then_the_order_shown() {
