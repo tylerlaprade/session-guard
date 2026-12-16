@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 type AntigravityWorkspaces = HashMap<String, Option<PathBuf>>;
@@ -29,9 +29,12 @@ struct CachedHistory {
     workspaces: Arc<AntigravityWorkspaces>,
 }
 
-static ANTIGRAVITY_HISTORY: OnceLock<Mutex<Option<CachedHistory>>> = OnceLock::new();
+static ANTIGRAVITY_HISTORY: Mutex<Option<CachedHistory>> = Mutex::new(None);
 
-fn antigravity_history(path: &Path) -> Result<Arc<AntigravityWorkspaces>> {
+fn antigravity_history(
+    path: &Path,
+    cache: &Mutex<Option<CachedHistory>>,
+) -> Result<Arc<AntigravityWorkspaces>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -47,8 +50,7 @@ fn antigravity_history(path: &Path) -> Result<Arc<AntigravityWorkspaces>> {
         size: metadata.len(),
         modified: metadata.modified()?,
     };
-    let mut cache = ANTIGRAVITY_HISTORY
-        .get_or_init(|| Mutex::new(None))
+    let mut cache = cache
         .lock()
         .map_err(|_| anyhow::anyhow!("Antigravity history cache lock poisoned"))?;
     if let Some(cached) = cache.as_ref().filter(|cached| cached.identity == identity) {
@@ -99,7 +101,7 @@ pub(crate) fn read_antigravity_metadata(path: &Path) -> Result<Option<SessionMet
     let Some(root) = path.ancestors().nth(5) else {
         return Ok(None);
     };
-    let workspaces = antigravity_history(&root.join("history.jsonl"))?;
+    let workspaces = antigravity_history(&root.join("history.jsonl"), &ANTIGRAVITY_HISTORY)?;
     let Some(workspace) = workspaces.get(session_id) else {
         return Ok(None);
     };
@@ -581,6 +583,7 @@ mod tests {
 
     #[test]
     fn antigravity_history_uses_native_order_and_reloads_an_atomic_replacement() {
+        let cache = Mutex::new(None);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("history.jsonl");
         fs::write(
@@ -591,12 +594,15 @@ mod tests {
             ),
         )
         .unwrap();
-        let first = antigravity_history(&path).unwrap();
+        let first = antigravity_history(&path, &cache).unwrap();
         assert_eq!(
             first.get("session"),
             Some(&Some(PathBuf::from("/work/second")))
         );
-        assert!(Arc::ptr_eq(&first, &antigravity_history(&path).unwrap()));
+        assert!(Arc::ptr_eq(
+            &first,
+            &antigravity_history(&path, &cache).unwrap()
+        ));
         let replacement = directory.path().join("next.jsonl");
         fs::write(
             &replacement,
@@ -605,13 +611,14 @@ mod tests {
         .unwrap();
         fs::rename(replacement, &path).unwrap();
         assert_eq!(
-            antigravity_history(&path).unwrap().get("session"),
+            antigravity_history(&path, &cache).unwrap().get("session"),
             Some(&Some(PathBuf::from("/work/third")))
         );
     }
 
     #[test]
     fn antigravity_unknown_and_conflicting_workspaces_are_not_guessed() {
+        let cache = Mutex::new(None);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("history.jsonl");
         fs::write(
@@ -624,7 +631,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let history = antigravity_history(&path).unwrap();
+        let history = antigravity_history(&path, &cache).unwrap();
         assert_eq!(history.get("same-item"), Some(&None));
         assert_eq!(history.get("unknown"), Some(&None));
     }
