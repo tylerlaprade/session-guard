@@ -211,12 +211,34 @@ pub(crate) fn client_evidence(
 }
 
 fn resumed_id(arguments: &[String]) -> Option<&str> {
-    let [binary, command, session_id] = arguments else {
-        return None;
-    };
-    if Path::new(binary).file_name()? != "codex" || command != "resume" {
+    let mut args = arguments.iter().map(String::as_str);
+    if Path::new(args.next()?).file_name()? != "codex" {
         return None;
     }
+    let mut has_model = false;
+    let mut resume = false;
+    let mut id = None;
+    while let Some(arg) = args.next() {
+        let model = match arg {
+            "--model" | "-m" => args.next()?,
+            "resume" if !resume => {
+                resume = true;
+                continue;
+            }
+            _ if !arg.starts_with('-') && resume && id.is_none() => {
+                id = Some(arg);
+                continue;
+            }
+            _ => arg
+                .strip_prefix("--model=")
+                .or_else(|| arg.strip_prefix("-m"))?,
+        };
+        if has_model || model.is_empty() || model.starts_with('-') || model == "=" {
+            return None;
+        }
+        has_model = true;
+    }
+    let session_id = id?;
     (session_id.len() == 36
         && session_id.chars().enumerate().all(|(index, value)| {
             if [8, 13, 18, 23].contains(&index) {
@@ -612,10 +634,27 @@ mod recovery_tests {
     #[test]
     fn recovery_discovery_requires_the_explicit_native_idle_resume_shape() {
         let id = "01234567-89ab-4cde-8fab-0123456789ab";
-        assert_eq!(resumed_id(&arguments(&["codex", "resume", id])), Some(id));
+        for values in [
+            vec!["codex", "resume", id],
+            vec!["codex", "resume", id, "--model", "example"],
+            vec!["codex", "resume", "--model=example", id],
+            vec!["codex", "-m", "example", "resume", id],
+            vec!["codex", "resume", id, "-m", "example"],
+            vec!["codex", "resume", "-mexample", id],
+        ] {
+            assert_eq!(resumed_id(&arguments(&values)), Some(id), "{values:?}");
+        }
         for values in [
             vec!["codex", "exec", "resume", id],
             vec!["codex", "resume", "--last"],
+            vec!["codex", "resume", id, "--model"],
+            vec!["codex", "resume", id, "--model="],
+            vec!["codex", "resume", id, "-m="],
+            vec!["codex", "-m", "first", "resume", id, "-m", "second"],
+            vec!["codex", "resume", id, "-m", "--last"],
+            vec!["codex", "resume", id, "--model", "example", "prompt"],
+            vec!["codex", "resume", "--model", id],
+            vec!["codex", "resume", id, "--unknown", "example"],
             vec!["codex", "resume", "a title"],
             vec!["codex", "resume", id, "a prompt"],
             vec!["codex", "--unknown", "resume", id],
