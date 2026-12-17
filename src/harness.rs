@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 /// What a discovered session tells us: its id, its working directory, and when
 /// it was last active.
 pub type SessionMetadata = (String, PathBuf, Timestamp);
+pub type ProcessDiscovery =
+    fn(&ProcInfo) -> Option<Result<crate::sessions::SessionRecord, &'static str>>;
 pub type MetadataReader = fn(&Path) -> Result<Option<SessionMetadata>>;
 
 // The tools run hooks with whatever PATH launched them, which lacks the login
@@ -322,7 +324,7 @@ pub struct Harness {
     /// Recovers a live session id from a process that never fired a hook.
     pub session_id_from_process: Option<fn(&ProcInfo) -> Option<String>>,
     /// Resolves native process ownership when argv alone cannot identify a recoverable frontend.
-    pub discover_process: Option<fn(&ProcInfo) -> Option<crate::sessions::SessionRecord>>,
+    pub discover_process: Option<ProcessDiscovery>,
     pub is_unused_spare: Option<fn(&Path, &str) -> bool>,
     /// Environment variable a live session exports carrying its own id.
     pub session_id_env: Option<&'static str>,

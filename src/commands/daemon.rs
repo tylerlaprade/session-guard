@@ -194,7 +194,8 @@ pub fn run() -> Result<()> {
     }
     let mut held_under = held_lockout(&summary);
 
-    let added = reconcile_from_scan()?;
+    let mut previous_rejections = scan::Rejections::new();
+    let added = reconcile_from_scan(&mut previous_rejections)?;
     if added > 0 {
         log_line(&format!("scan added {added} sessions"))?;
     }
@@ -357,7 +358,7 @@ pub fn run() -> Result<()> {
 
         seconds_until_monitor -= 1;
         if seconds_until_monitor == 0 {
-            let added = reconcile_from_scan()?;
+            let added = reconcile_from_scan(&mut previous_rejections)?;
             if added > 0 {
                 log_line(&format!("scan added {added} sessions"))?;
             }
@@ -507,11 +508,43 @@ fn update_installed_hooks() -> Result<()> {
     Ok(())
 }
 
-pub fn reconcile_from_scan() -> Result<usize> {
+fn exclude_registered(
+    rejected: &mut scan::Rejections,
+    sessions: &[SessionRecord],
+    snapshot: Option<&ProcessSnapshot>,
+) {
+    rejected.retain(|pid, _| {
+        !sessions.iter().any(|session| {
+            session.pid == Some(*pid)
+                && session.state == SessionState::Active
+                && snapshot.is_none_or(|processes| session_tool_is_alive(session, processes))
+        })
+    });
+}
+
+fn report_rejections(
+    previous: &mut scan::Rejections,
+    current: scan::Rejections,
+    mut report: impl FnMut(&str) -> Result<()>,
+) {
+    for (pid, reason) in &current {
+        if previous.get(pid) != Some(reason) {
+            let _ = report(&format!("idle resume skipped pid={pid}: {reason}"));
+        }
+    }
+    *previous = current;
+}
+
+fn reconcile_from_scan(previous: &mut scan::Rejections) -> Result<usize> {
+    let mut rejected = scan::Rejections::new();
     let path = paths::sessions_file()?;
     let _ = sessions::repair_if_corrupt(&path)?;
-    let processes = process::list_processes().unwrap_or_default();
-    let mut scanned = scan::discover_sessions(&processes).unwrap_or_default();
+    let Ok(processes) = process::list_processes() else {
+        return Ok(0);
+    };
+    let discovery = scan::discover_sessions(&processes, &mut rejected);
+    let complete = discovery.is_ok();
+    let mut scanned = discovery.unwrap_or_default();
     let snapshot = ProcessSnapshot::capture().ok();
     if let Some(snapshot) = snapshot.as_ref() {
         let tracked: HashSet<i32> = sessions::read_sessions(&path)?
@@ -522,16 +555,24 @@ pub fn reconcile_from_scan() -> Result<usize> {
         scanned.extend(scan::discover_editors(&processes, &tracked));
     }
 
-    sessions::with_sessions_mut(&path, |sessions| {
+    let added = sessions::with_sessions_mut(&path, |sessions| {
         let mut added = 0;
         for scanned_session in scanned {
             if scanned_session.tool.spec().discover_process.is_some() {
-                let Some(snapshot) = snapshot.as_ref() else {
-                    continue;
+                let reason = match snapshot.as_ref() {
+                    None => Some("process snapshot unavailable"),
+                    Some(snapshot) if !session_is_alive(&scanned_session, snapshot) => {
+                        Some("client or shell no longer live")
+                    }
+                    Some(snapshot) if !can_adopt_scanned(&scanned_session, sessions, snapshot) => {
+                        Some("conflicting or ending registry owner")
+                    }
+                    Some(_) => None,
                 };
-                if !session_is_alive(&scanned_session, snapshot)
-                    || !can_adopt_scanned(&scanned_session, sessions, snapshot)
-                {
+                if let Some(reason) = reason {
+                    if let Some(pid) = scanned_session.pid {
+                        rejected.insert(pid, reason);
+                    }
                     continue;
                 }
             }
@@ -563,8 +604,13 @@ pub fn reconcile_from_scan() -> Result<usize> {
                 added += 1;
             }
         }
+        exclude_registered(&mut rejected, sessions, snapshot.as_ref());
         Ok(added)
-    })
+    })?;
+    if complete {
+        report_rejections(previous, rejected, log_line);
+    }
+    Ok(added)
 }
 
 fn can_adopt_scanned(
@@ -3308,6 +3354,52 @@ mod tests {
         }
         namesake.kill().unwrap();
         namesake.wait().unwrap();
+    }
+
+    #[test]
+    fn resume_diagnostics_exclude_registered_processes_but_not_reused_pids() {
+        let snapshot = ProcessSnapshot::capture().unwrap();
+        let pid = i32::try_from(std::process::id()).unwrap();
+        let mut record = sample(crate::tool("codex"), "registered");
+        record.pid = Some(pid);
+        record.pid_started_at = process::process_start_identity(pid).ok();
+        let mut rejected = scan::Rejections::from([(pid, "first"), (i32::MAX, "second")]);
+        exclude_registered(
+            &mut rejected,
+            std::slice::from_ref(&record),
+            Some(&snapshot),
+        );
+        assert_eq!(rejected, scan::Rejections::from([(i32::MAX, "second")]));
+        record.pid_started_at = Some("an earlier process".into());
+        rejected.insert(pid, "first");
+        exclude_registered(&mut rejected, &[record], Some(&snapshot));
+        assert_eq!(rejected.get(&pid), Some(&"first"));
+    }
+
+    #[test]
+    fn resume_rejections_report_only_pid_and_changed_reason() {
+        let mut previous = scan::Rejections::new();
+        let mut lines = Vec::new();
+        for reasons in [
+            scan::Rejections::from([(42, "first")]),
+            scan::Rejections::from([(42, "first")]),
+            scan::Rejections::from([(42, "second")]),
+            scan::Rejections::new(),
+            scan::Rejections::from([(42, "second")]),
+        ] {
+            report_rejections(&mut previous, reasons, |line| {
+                lines.push(line.to_owned());
+                Ok(())
+            });
+        }
+        assert_eq!(
+            lines,
+            [
+                "idle resume skipped pid=42: first",
+                "idle resume skipped pid=42: second",
+                "idle resume skipped pid=42: second"
+            ]
+        );
     }
 
     #[test]

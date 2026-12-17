@@ -264,48 +264,64 @@ fn resumed_paths(
 
 pub(crate) fn resumed_session(
     candidate: &process::ProcInfo,
-) -> Option<crate::sessions::SessionRecord> {
+) -> Option<Result<crate::sessions::SessionRecord, &'static str>> {
     if !candidate.command.contains("codex") || !candidate.command.contains("resume") {
         return None;
     }
     let arguments = process::process_arguments(candidate.pid)?;
     let session_id = resumed_id(&arguments)?;
-    let started = process::process_start_identity(candidate.pid).ok()?;
-    let tool = Tool::from_id("codex")?;
-    let server = serving(tool)?;
-    let server_started = process::process_start_identity(server).ok()?;
+    Some(verify_resume(candidate.pid, session_id))
+}
+
+fn verify_resume(
+    pid: i32,
+    session_id: &str,
+) -> Result<crate::sessions::SessionRecord, &'static str> {
+    let started =
+        process::process_start_identity(pid).map_err(|_| "client identity unavailable")?;
+    let tool = Tool::from_id("codex").ok_or("unknown harness")?;
+    let server = serving(tool).ok_or("control endpoint unavailable")?;
+    let server_started =
+        process::process_start_identity(server).map_err(|_| "server identity unavailable")?;
     let (client, read) = client_details(&ServedThread {
         tool,
         server,
         session_id,
     })
-    .ok()??;
-    if client != candidate.pid {
-        return None;
+    .map_err(|_| "server could not verify the terminal client")?
+    .ok_or("thread does not accept direct input")?;
+    if client != pid {
+        return Err("another client owns the thread");
     }
-    let (directory, transcript) = resumed_paths(&read, session_id)?;
+    let (directory, transcript) =
+        resumed_paths(&read, session_id).ok_or("missing or mismatched thread metadata")?;
     let crate::harness::Discovery::Jsonl {
         session_id_from_path,
         ..
     } = &tool.spec().discovery
     else {
-        return None;
+        return Err("unsupported transcript format");
     };
     if !crate::transcripts::holds_transcript(tool, &transcript)
         || !transcript.is_file()
         || session_id_from_path(&transcript).as_deref() != Some(session_id)
-        || process::process_directory(client).as_ref() != Some(&directory)
     {
-        return None;
+        return Err("transcript missing or mismatched");
     }
-    let shell = process::parent_pid(client)?;
-    let shell_started = process::process_start_identity(shell).ok()?;
-    if !process::process_arguments(shell)?.first()?.starts_with('-') {
-        return None;
+    if process::process_directory(client).as_ref() != Some(&directory) {
+        return Err("working directory mismatch");
     }
-    let tab = crate::adapters::terminal_tab(client)?;
+    let shell = process::parent_pid(client).ok_or("parent unavailable")?;
+    let shell_started =
+        process::process_start_identity(shell).map_err(|_| "shell identity unavailable")?;
+    if !process::process_arguments(shell)
+        .is_some_and(|args| args.first().is_some_and(|name| name.starts_with('-')))
+    {
+        return Err("login shell not confirmed");
+    }
+    let tab = crate::adapters::terminal_tab(client).ok_or("terminal tab unavailable")?;
     if !crate::adapters::rex::has_foreground(&tab, client) {
-        return None;
+        return Err("foreground client not confirmed");
     }
     let mut record = crate::sessions::SessionRecord::new(
         tool,
@@ -327,6 +343,7 @@ pub(crate) fn resumed_session(
         && process::process_start_identity(server).ok().as_ref() == Some(&server_started)
         && serving(tool) == Some(server))
     .then_some(record)
+    .ok_or("owner changed during verification")
 }
 
 fn accepts_direct_input(read: &Value) -> Result<bool> {
@@ -697,8 +714,9 @@ mod recovery_tests {
             ppid: process::parent_pid(pid).unwrap(),
             command: process::process_arguments(pid).unwrap().join(" "),
         };
-        let record =
-            resumed_session(&candidate).expect("native idle resume was not independently verified");
+        let record = resumed_session(&candidate)
+            .expect("expected explicit resume")
+            .expect("native idle resume was not independently verified");
         assert_eq!(record.session_id, id);
         assert_eq!(record.pid, Some(pid));
         println!("{}", serde_json::to_string(&record).unwrap());
@@ -712,7 +730,8 @@ mod recovery_tests {
                 let start = std::time::Instant::now();
                 let processes = process::list_processes().unwrap();
                 let discovered = if native {
-                    crate::scan::discover_sessions(&processes).unwrap()
+                    crate::scan::discover_sessions(&processes, &mut crate::scan::Rejections::new())
+                        .unwrap()
                 } else {
                     crate::scan::discover_argv_sessions(&processes).unwrap()
                 };

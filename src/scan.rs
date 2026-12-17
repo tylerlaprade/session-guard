@@ -13,7 +13,12 @@ use crate::transcripts;
 use anyhow::Result;
 use std::path::PathBuf;
 
-pub fn discover_sessions(processes: &[ProcInfo]) -> Result<Vec<SessionRecord>> {
+pub type Rejections = std::collections::BTreeMap<i32, &'static str>;
+
+pub fn discover_sessions(
+    processes: &[ProcInfo],
+    rejected: &mut Rejections,
+) -> Result<Vec<SessionRecord>> {
     let mut records = discover_argv_sessions(processes)?;
     for tool in Tool::all() {
         let Some(discover) = tool.spec().discover_process else {
@@ -21,13 +26,20 @@ pub fn discover_sessions(processes: &[ProcInfo]) -> Result<Vec<SessionRecord>> {
         };
         let home = paths::tool_home(tool)?;
         for process in processes {
-            let Some(record) = discover(process) else {
-                continue;
+            let record = match discover(process) {
+                None => continue,
+                Some(Err(reason)) => {
+                    rejected.insert(process.pid, reason);
+                    continue;
+                }
+                Some(Ok(record)) => record,
             };
             if !is_unused_spare(tool, &record.session_id)
                 && !register::is_internal_directory(&record.directory, &home)
             {
                 records.push(record);
+            } else {
+                rejected.insert(process.pid, "internal session");
             }
         }
     }
