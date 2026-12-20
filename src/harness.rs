@@ -916,6 +916,8 @@ fn antigravity_accepts_arguments(arguments: &[String]) -> bool {
             "agent",
             "changelog",
             "mic-serve",
+            "server",
+            "agentview",
         ],
         &[
             "--model",
@@ -935,8 +937,9 @@ fn antigravity_accepts_arguments(arguments: &[String]) -> bool {
             "--input-format",
             "--json-schema",
             "--print-timeout",
+            "--hub-port",
         ],
-        &["--print", "-p", "--prompt"],
+        &["--print", "-p", "--prompt", "--hub"],
     )
 }
 
@@ -1137,8 +1140,25 @@ mod tests {
             "agy",
             "--print=probe"
         ])));
-        assert!(!super::antigravity_accepts_arguments(&arguments(&[
-            "agy", "acp"
+        for rejected in [
+            &["agy", "acp"][..],
+            &["agy", "server"],
+            &["agy", "--add-dir", "/work", "server", "run"],
+            &["agy", "agentview"],
+            &["agy", "agentview", "--needs-you"],
+            &["agy", "--hub"],
+            &["agy", "--hub-port", "4400", "--hub"],
+        ] {
+            assert!(
+                !super::antigravity_accepts_arguments(&arguments(rejected)),
+                "{rejected:?}"
+            );
+        }
+        assert!(super::antigravity_accepts_arguments(&arguments(&[
+            "agy",
+            "--server",
+            "--hub-port",
+            "4400"
         ])));
     }
 
