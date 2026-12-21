@@ -464,6 +464,12 @@ elif args[:2] == ["block", "call"] and args[-1] == "program_resume_records":
     print(json.dumps({"records": []}))
 elif args[:2] == ["block", "call"] and args[-1] == "process":
     print(json.dumps({"foreground": {"argv0": "-zsh"}}))
+elif args[:3] == ["block", "call", "-b"] and args[-1] == "program_status":
+    owner = home / "reported" / args[3]
+    print(json.dumps({"records": [
+        {"state": "idle", "app": "claude-code", "updated_at": "2026-12-21T16:00:00-05:00",
+         "owner": {"pid": int(owner.read_text()), "name": "claude"}}
+    ] if owner.exists() else []}))
 elif args[:2] == ["send", "-b"]:
     block, typed = args[2], args[3].lstrip("\x15")
     with (home / "typed").open("a") as output:
@@ -571,6 +577,107 @@ fn rex_confirms_each_tool_in_the_tab_it_was_typed_into_however_long_its_wait_cam
     assert_eq!(restored["state"], "active");
     assert_eq!(restored["restore_pending"], false);
     assert_eq!(restored["terminal_tab"]["id"], blocks[1]);
+}
+
+#[test]
+fn rex_types_each_claude_once_the_one_before_has_reported_its_status() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path();
+    let config = home.join(".config/session-guard");
+    let bin = home.join("bin");
+    let parked = home.join("parked");
+    let reported = home.join("reported");
+    for folder in [&config, &bin, &parked, &reported] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fake_mac_tools(&bin);
+    let blocks = ["block:reports", "block:silent"];
+    fake_rex(&bin, &parked, &blocks);
+    fs::copy(common::example("alacritty"), parked.join("claude")).unwrap();
+    let reports = "3f1e2d4c-5b6a-4798-8a1b-2c3d4e5f6a7b";
+    let silent = "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d";
+    let idle_since = Timestamp::now() - Age::from_hours(72);
+    let record = |session: &str, block: &str| {
+        json!({
+            "session_id": session, "tool": "claude", "pid": 2_147_483_647,
+            "shell_pid": 2_147_483_646, "directory": home, "session_name": null,
+            "registered_at": idle_since, "last_seen_at": idle_since, "state": "recoverable",
+            "dead_at": idle_since, "restore_pending": true,
+            "terminal_tab": {"terminal": "rex", "id": block}
+        })
+    };
+    fs::write(config.join("terminal"), "rex\n").unwrap();
+    fs::write(
+        config.join("active-sessions.json"),
+        json!([record(reports, blocks[0]), record(silent, blocks[1])]).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        config.join("daemon-heartbeat"),
+        json!({"timestamp": Timestamp::now(), "boot_id": "previous-boot"}).to_string(),
+    )
+    .unwrap();
+    let _daemon = Daemon {
+        child: spawn_daemon(home, &bin, reports),
+        launcher_pid: home.join("launcher.pid"),
+        terminal: None,
+    };
+    let typed = || fs::read_to_string(home.join("typed")).unwrap_or_default();
+    let daemon_log = || fs::read_to_string(config.join("daemon.log")).unwrap_or_default();
+    let owner = |session: &str| {
+        let records: Value =
+            serde_json::from_slice(&fs::read(config.join("active-sessions.json")).ok()?).ok()?;
+        records
+            .as_array()?
+            .iter()
+            .find(|record| record["session_id"] == session && record["state"] == "active")
+            .and_then(|record| record["pid"].as_u64())
+    };
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {}\n{}",
+                daemon_log(),
+                typed()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    wait_for("the first Claude to start", &|| owner(reports).is_some());
+    thread::sleep(Duration::from_millis(500));
+    assert!(!typed().contains(silent), "{}", typed());
+    let reported_at = Instant::now();
+    fs::write(
+        reported.join(blocks[0]),
+        owner(reports).unwrap().to_string(),
+    )
+    .unwrap();
+    wait_for("the second Claude to be typed", &|| {
+        typed().contains(silent)
+    });
+    assert!(
+        reported_at.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        reported_at.elapsed()
+    );
+    wait_for("the restore to finish", &|| {
+        daemon_log().contains("Restored ")
+    });
+    let log = daemon_log();
+    assert!(log.contains("Restored 2 sessions (2 Claude Code"), "{log}");
+    assert!(
+        log.contains(&format!(
+            "went on without a status report from claude {silent}"
+        )),
+        "{log}"
+    );
+    assert!(
+        !log.contains(&format!("status report from claude {reports}")),
+        "{log}"
+    );
 }
 
 struct Tab {

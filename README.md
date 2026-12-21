@@ -282,8 +282,8 @@ daemon finds the tool's process naming the session and records it as the
 owner. Codex fires no hook before a resumed thread's first prompt, so an idle
 restored Codex is confirmed by its process alone. The daemon tells the process
 it started by the tab it typed the resume into, in a terminal that names its
-tabs (Rex, which gets every restore typed at once and each one awaited in
-turn), and in other terminals by the process starting no earlier than the
+tabs (Rex, which can type a restore before an earlier one is confirmed),
+and in other terminals by the process starting no earlier than the
 daemon began waiting on that tab. An open tab alone is insufficient.
 
 A session whose tool is already running is never opened again, in any
@@ -640,11 +640,24 @@ The tab in view comes back first. It is the selected tab of the Rex session the
 app shows in its front window, which the app keeps in its preferences as
 `Workspace.lastFocusedSession`, and when the app names a session this server
 lacks, no tab is in view. Its resume is typed alone, and the rest follow
-together once it has started, in the order the sidebar shows them: the Rex
-sessions from the top, each one's tabs in theirs. Rex reruns its trusted
-commands together on its own, so this order governs only the resumes
-session-guard types. If any session fails to resume, a macOS notification
-names it; a restore that works shows itself in the tabs it fills.
+once it has started, in the order the sidebar shows them: the Rex sessions
+from the top, each one's tabs in theirs. Rex reruns its trusted commands
+together on its own, so this order governs only the resumes session-guard
+types. If any session fails to resume, a macOS notification names it; a
+restore that works shows itself in the tabs it fills.
+
+Claude Code asks its terminal once, as it starts, whether it takes status
+reports (OSC 7501), and gives up for good when the answer is about two seconds
+late. Claude Code sessions started together slow each other down until most of
+them miss the answer and never report their status in Rex. So each Claude Code
+resume is typed once the one before has started: Rex holds a status record from
+that session's own process, or three seconds have passed since its owner was
+confirmed, for a Claude Code that never reports, such as one with terminal
+titles turned off. Each one finds its tab and waits for its prompt meanwhile,
+so only the typing waits its turn. A Claude Code that never comes up holds the
+next one until its restore stops waiting for an owner. Other tools ask no such
+question, so their resumes are typed together, without waiting for Claude Code
+or for each other.
 
 ### Restarting a crashed terminal
 

@@ -74,8 +74,11 @@ pub trait TerminalAdapter {
     }
     /// Runs `command` at the prompt of the tab a `TerminalTab` names, replacing
     /// anything typed there.
-    fn run_in_named_tab(&self, _tab: &str, _command: &str) -> Result<NamedTab> {
+    fn run_in_named_tab(&self, _tab: &str, _command: &str, _ready: &dyn Fn()) -> Result<NamedTab> {
         Ok(NamedTab::Unavailable)
+    }
+    fn awaits_status_from(&self, _tab: &str, _program: i32, _app: &str) -> Result<bool> {
+        Ok(false)
     }
     /// What has the focus before a restore pass opens its tabs, for a terminal
     /// whose new tabs take it.

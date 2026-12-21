@@ -637,6 +637,8 @@ fn can_adopt_scanned(
 }
 
 const RESTORE_RECEIPT_TIMEOUT: Duration = Duration::from_secs(15);
+const STATUS_REPORT_WAIT: Duration = Duration::from_secs(3);
+const STATUS_POLL: Duration = Duration::from_millis(100);
 const SHELL_PROMPT_WAIT: Duration = Duration::from_secs(2);
 // `claude --bg` starts its background service on first use.
 const BACKGROUND_START_TIMEOUT: Duration = Duration::from_secs(60);
@@ -947,7 +949,7 @@ fn open_restores_in(
 
         focus.note(adapter.as_ref());
         let reopened = restore_line(path, &session.session_id)
-            .and_then(|command| open_restored_tab(adapter.as_ref(), &session, &command));
+            .and_then(|command| open_restored_tab(adapter.as_ref(), &session, &command, &|| ()));
         if matches!(reopened, Ok(Reopened::TabClosed)) {
             retire_closed_tab(path, &session)?;
             log_line(&format!(
@@ -963,7 +965,7 @@ fn open_restores_in(
         let owned = reopened.and_then(|reopened| {
             wait_for_restore_owner(path, &session.session_id, reopened.tab(&session))
         });
-        record_owner(summary, &session, owned)?;
+        record_owner(summary, &session, owned.map(drop))?;
     }
     if let Err(error) = in_view.give_back(adapter.as_ref(), path) {
         log_line(&format!(
@@ -978,11 +980,6 @@ fn open_restores_in(
     Ok(())
 }
 
-/// A terminal without windows types each restore into a tab of its own, with no
-/// focus to share and no Screen Time lockout. The tab in view comes back
-/// first, alone, and the rest follow it together once it has started, in the
-/// order the terminal shows them. A terminal that is not up yet is started,
-/// and its sessions wait for its return if it does not come up.
 fn open_restores_at_once(
     kind: TerminalKind,
     mut to_open: Vec<SessionRecord>,
@@ -1016,7 +1013,6 @@ fn named_tab(session: &SessionRecord) -> Option<&str> {
     session.terminal_tab.as_ref().map(|tab| tab.id.as_str())
 }
 
-/// Types every restore at once and awaits their owners together.
 fn reopen_together(
     kind: TerminalKind,
     on_screen: &TabsOnScreen,
@@ -1024,23 +1020,34 @@ fn reopen_together(
     summary: &mut RestoreSummary,
     path: &std::path::Path,
 ) -> Result<()> {
-    let reopened: Vec<(SessionRecord, Result<Reopened>)> = thread::scope(|scope| {
-        let typing: Vec<_> = to_open
-            .into_iter()
-            .map(|session| {
-                scope.spawn(move || {
-                    let reopened = reopen_named(adapter_for(kind).as_ref(), on_screen, &session);
-                    (session, reopened)
-                })
-            })
-            .collect();
-        typing
-            .into_iter()
-            .filter_map(|typed| typed.join().ok())
-            .collect()
-    });
+    let reopened = reopen_in_turn(
+        to_open,
+        |session, ready| reopen_named(adapter_for(kind).as_ref(), on_screen, session, ready),
+        |session, reopened| {
+            let owner = |tab: &str| wait_for_restore_owner(path, &session.session_id, Some(tab));
+            let adapter = adapter_for(kind);
+            let reported = await_start(
+                adapter.as_ref(),
+                session,
+                reopened,
+                owner,
+                STATUS_REPORT_WAIT,
+            )?;
+            if matches!(reported, Ok(false)) {
+                let _ = log_line(&format!(
+                    "went on without a status report from {} {}",
+                    session.tool, session.session_id
+                ));
+            }
+            Some(reported.map(drop))
+        },
+    );
     let mut awaiting = Vec::new();
-    for (session, reopened) in reopened {
+    for (session, reopened, started) in reopened {
+        if let Some(owned) = started {
+            record_owner(summary, &session, owned)?;
+            continue;
+        }
         match reopened {
             Ok(Reopened::TabClosed) => {
                 retire_closed_tab(path, &session)?;
@@ -1063,9 +1070,76 @@ fn reopen_together(
     }
     for (session, reopened) in awaiting {
         let owned = wait_for_restore_owner(path, &session.session_id, reopened.tab(&session));
-        record_owner(summary, &session, owned)?;
+        record_owner(summary, &session, owned.map(drop))?;
     }
     Ok(())
+}
+
+type Reopening = (SessionRecord, Result<Reopened>, Option<Result<()>>);
+
+fn reopen_in_turn(
+    to_open: Vec<SessionRecord>,
+    reopen: impl Fn(&SessionRecord, &dyn Fn()) -> Result<Reopened> + Sync,
+    await_start: impl Fn(&SessionRecord, &Reopened) -> Option<Result<()>> + Sync,
+) -> Vec<Reopening> {
+    let mut previous = None;
+    thread::scope(|scope| {
+        let typing: Vec<_> = to_open
+            .into_iter()
+            .map(|session| {
+                let turn = session.tool.spec().asks_for_status_once.map(|_| {
+                    let (pass, next) = std::sync::mpsc::channel::<()>();
+                    (previous.replace(next), pass)
+                });
+                let (reopen, await_start) = (&reopen, &await_start);
+                scope.spawn(move || {
+                    let Some((turn, _pass)) = turn else {
+                        let reopened = reopen(&session, &|| ());
+                        return (session, reopened, None);
+                    };
+                    let wait_for_turn = || {
+                        if let Some(turn) = &turn {
+                            let _ = turn.recv();
+                        }
+                    };
+                    let reopened = reopen(&session, &wait_for_turn);
+                    let started = reopened
+                        .as_ref()
+                        .ok()
+                        .and_then(|reopened| await_start(&session, reopened));
+                    wait_for_turn();
+                    (session, reopened, started)
+                })
+            })
+            .collect();
+        typing
+            .into_iter()
+            .filter_map(|typed| typed.join().ok())
+            .collect()
+    })
+}
+
+fn await_start(
+    adapter: &dyn TerminalAdapter,
+    session: &SessionRecord,
+    reopened: &Reopened,
+    owner: impl FnOnce(&str) -> Result<i32>,
+    report_wait: Duration,
+) -> Option<Result<bool>> {
+    let Reopened::InATab(Some(tab)) = reopened else {
+        return None;
+    };
+    let app = session.tool.spec().asks_for_status_once?;
+    Some(owner(tab).map(|program| {
+        let deadline = Instant::now() + report_wait;
+        loop {
+            match adapter.awaits_status_from(tab, program, app) {
+                Ok(false) => return true,
+                Ok(true) if Instant::now() < deadline => thread::sleep(STATUS_POLL),
+                Ok(true) | Err(_) => return false,
+            }
+        }
+    }))
 }
 
 // A tab the terminal still shows after it restarts may already be resuming its
@@ -1074,6 +1148,7 @@ fn reopen_named(
     adapter: &dyn TerminalAdapter,
     on_screen: &TabsOnScreen,
     session: &SessionRecord,
+    ready: &dyn Fn(),
 ) -> Result<Reopened> {
     if let Some(tab) = named_tab(session)
         && on_screen.shows(tab)
@@ -1085,6 +1160,7 @@ fn reopen_named(
         adapter,
         session,
         &restore_line(&paths::sessions_file()?, &session.session_id)?,
+        ready,
     )
 }
 
@@ -1299,20 +1375,24 @@ fn open_restored_tab(
     adapter: &dyn TerminalAdapter,
     session: &SessionRecord,
     command: &str,
+    ready: &dyn Fn(),
 ) -> Result<Reopened> {
-    match run_in_session_tab(adapter, session, command)? {
+    match run_in_session_tab(adapter, session, command, ready)? {
         NamedTab::Ran => Ok(Reopened::InATab(named_tab(session).map(str::to_string))),
         NamedTab::Closed if !session.tab_ended_by_reboot && session.crashed_by.is_none() => {
             Ok(Reopened::TabClosed)
         }
-        NamedTab::Closed | NamedTab::Unavailable => adapter
-            .open_tab(
-                &session.directory,
-                command,
-                Selection::Take,
-                session.terminal_tab.as_ref(),
-            )
-            .map(Reopened::InATab),
+        NamedTab::Closed | NamedTab::Unavailable => {
+            ready();
+            adapter
+                .open_tab(
+                    &session.directory,
+                    command,
+                    Selection::Take,
+                    session.terminal_tab.as_ref(),
+                )
+                .map(Reopened::InATab)
+        }
     }
 }
 
@@ -1334,12 +1414,13 @@ fn run_in_session_tab(
     adapter: &dyn TerminalAdapter,
     session: &SessionRecord,
     command: &str,
+    ready: &dyn Fn(),
 ) -> Result<NamedTab> {
     session
         .terminal_tab
         .as_ref()
         .map_or(Ok(NamedTab::Unavailable), |tab| {
-            adapter.run_in_named_tab(&tab.id, command)
+            adapter.run_in_named_tab(&tab.id, command, ready)
         })
 }
 
@@ -1406,7 +1487,7 @@ fn start_in_background(
         }
         Ok(())
     })?;
-    started
+    started.map(drop)
 }
 
 /// Opens a tab for each session resumed in the background, once the terminal
@@ -1595,7 +1676,7 @@ fn wait_for_restore_owner(
     path: &std::path::Path,
     session_id: &str,
     tab: Option<&str>,
-) -> Result<()> {
+) -> Result<i32> {
     // Start times count whole seconds, and the tab was opened before this.
     let typed_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
     let found = tab.map_or(Found::Since(typed_at), Found::InTab);
@@ -1609,15 +1690,17 @@ fn wait_for_restore_owner(
         else {
             anyhow::bail!("restore record no longer exists for {session_id}");
         };
-        if session.state == SessionState::Active && session_is_alive(session, &processes) {
-            return Ok(());
+        if let Some(owner) = session.pid.filter(|_| {
+            session.state == SessionState::Active && session_is_alive(session, &processes)
+        }) {
+            return Ok(owner);
         }
         if attempt % 5 == 4
             && let Some(tool) = process::list_processes()
                 .ok()
                 .and_then(|listed| running(session, found, &listed))
         {
-            return adopt(path, session_id, session.tool, tool);
+            return adopt(path, session_id, session.tool, tool).map(|()| tool);
         }
         if Instant::now() >= deadline {
             anyhow::bail!("restored tab did not register a live owner for {session_id}");
@@ -1627,12 +1710,6 @@ fn wait_for_restore_owner(
     unreachable!("the attempts outlast the deadline")
 }
 
-/// Where a session's process is found. A restore knows the process it
-/// started by the tab it typed the resume into, for a terminal that names its
-/// tabs, or else by the process starting no earlier than its wait: Rex gets
-/// every restore typed at once and each one awaited in turn, so a tool there
-/// can start long before its wait does. A tool's process names its session
-/// wherever it runs.
 #[derive(Clone, Copy)]
 enum Found<'a> {
     InTab(&'a str),
@@ -2575,7 +2652,7 @@ fn retype_in_tab(
     command: &str,
     came_up: impl FnOnce() -> bool,
 ) -> Retype {
-    let typed = (|| match run_in_session_tab(adapter, session, command)? {
+    let typed = (|| match run_in_session_tab(adapter, session, command, &|| ())? {
         NamedTab::Ran => Ok::<NamedTab, anyhow::Error>(NamedTab::Ran),
         NamedTab::Closed => Ok(NamedTab::Closed),
         NamedTab::Unavailable => Ok(if adapter.run_in_tab(tty, command)? {
@@ -3741,7 +3818,7 @@ mod tests {
         fn launch(&self) -> Result<()> {
             Ok(())
         }
-        fn run_in_named_tab(&self, tab: &str, _: &str) -> Result<NamedTab> {
+        fn run_in_named_tab(&self, tab: &str, _: &str, _: &dyn Fn()) -> Result<NamedTab> {
             self.asked.borrow_mut().push(tab.to_string());
             Ok(self.named_tab)
         }
@@ -3758,6 +3835,232 @@ mod tests {
                 .push(format!("return focus to {}", focus.app.as_deref().unwrap()));
             Ok(())
         }
+    }
+
+    struct StatusStandIn {
+        answers: fn(usize) -> Result<bool>,
+        asked: std::sync::Mutex<Vec<(String, i32, String)>>,
+    }
+
+    impl StatusStandIn {
+        fn answering(answers: fn(usize) -> Result<bool>) -> Self {
+            Self {
+                answers,
+                asked: std::sync::Mutex::default(),
+            }
+        }
+
+        fn times_asked(&self) -> usize {
+            self.asked.lock().unwrap().len()
+        }
+    }
+
+    impl TerminalAdapter for StatusStandIn {
+        fn open_tab(
+            &self,
+            _: &std::path::Path,
+            _: &str,
+            _: Selection,
+            _: Option<&crate::adapters::TerminalTab>,
+        ) -> Result<Option<String>> {
+            anyhow::bail!("a status wait opens no tab")
+        }
+        fn is_running(&self) -> bool {
+            true
+        }
+        fn launch(&self) -> Result<()> {
+            Ok(())
+        }
+        fn awaits_status_from(&self, tab: &str, program: i32, app: &str) -> Result<bool> {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push((tab.to_string(), program, app.to_string()));
+            (self.answers)(asked.len())
+        }
+    }
+
+    fn typed_into_its_tab(session: &SessionRecord) -> Reopened {
+        Reopened::InATab(Some(format!("block:{}", session.session_id)))
+    }
+
+    #[test]
+    fn only_claude_code_asks_its_terminal_once_whether_it_takes_status_reports() {
+        for spec in crate::harness::HARNESSES {
+            assert_eq!(
+                spec.asks_for_status_once,
+                (spec.id == "claude").then_some("claude-code"),
+                "{}",
+                spec.id
+            );
+        }
+    }
+
+    #[test]
+    fn a_claude_resume_waits_for_its_owner_then_its_status_report_within_a_bound() {
+        let session = sample(crate::tool("claude"), "abc");
+        let reopened = typed_into_its_tab(&session);
+        let wait = |terminal: &StatusStandIn, bound| {
+            let started = Instant::now();
+            let reported = await_start(
+                terminal,
+                &session,
+                &reopened,
+                |tab| {
+                    assert_eq!(tab, "block:abc");
+                    assert_eq!(terminal.times_asked(), 0);
+                    Ok(7)
+                },
+                bound,
+            );
+            (reported.unwrap().unwrap(), started.elapsed())
+        };
+        let on_the_third_ask = StatusStandIn::answering(|asked| Ok(asked < 3));
+        let (reported, took) = wait(&on_the_third_ask, std::time::Duration::from_secs(10));
+        assert!(reported);
+        assert!(took < std::time::Duration::from_secs(2));
+        assert_eq!(
+            *on_the_third_ask.asked.lock().unwrap(),
+            vec![("block:abc".to_string(), 7, "claude-code".to_string()); 3]
+        );
+
+        let bound = std::time::Duration::from_millis(300);
+        let (reported, took) = wait(&StatusStandIn::answering(|_| Ok(true)), bound);
+        assert!(!reported);
+        assert!(took >= bound && took < bound + std::time::Duration::from_secs(1));
+
+        let unreadable = StatusStandIn::answering(|_| anyhow::bail!("timed out after 1s"));
+        let (reported, took) = wait(&unreadable, std::time::Duration::from_secs(10));
+        assert!(!reported);
+        assert!(took < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn only_a_claude_typed_into_a_tab_with_an_owner_asks_its_terminal_for_a_status() {
+        let terminal = StatusStandIn::answering(|_| Ok(false));
+        let claude = sample(crate::tool("claude"), "abc");
+        let no_owner = await_start(
+            &terminal,
+            &claude,
+            &typed_into_its_tab(&claude),
+            |_| anyhow::bail!("restored tab did not register a live owner for abc"),
+            std::time::Duration::from_secs(10),
+        );
+        assert!(no_owner.unwrap().is_err());
+        for (session, reopened) in [
+            (
+                sample(crate::tool("codex"), "abc"),
+                typed_into_its_tab(&claude),
+            ),
+            (claude.clone(), Reopened::ByTerminal),
+            (claude.clone(), Reopened::TabClosed),
+            (claude.clone(), Reopened::InATab(None)),
+        ] {
+            assert!(
+                await_start(
+                    &terminal,
+                    &session,
+                    &reopened,
+                    |_| panic!("{reopened:?} awaited its owner"),
+                    std::time::Duration::from_secs(10),
+                )
+                .is_none()
+            );
+        }
+        assert_eq!(terminal.times_asked(), 0);
+    }
+
+    #[test]
+    fn each_claude_is_typed_once_the_one_before_has_started_while_the_rest_get_ready() {
+        let log = std::sync::Mutex::new(Vec::new());
+        let note = |line: String| log.lock().unwrap().push(line);
+        let noted = |line: &str| log.lock().unwrap().iter().any(|noted| noted == line);
+        let reopened = reopen_in_turn(
+            vec![
+                sample(crate::tool("claude"), "first"),
+                sample(crate::tool("codex"), "codex"),
+                sample(crate::tool("claude"), "second"),
+                sample(crate::tool("grok"), "grok"),
+            ],
+            |session, ready| {
+                note(format!("ready {}", session.session_id));
+                ready();
+                note(format!("typed {}", session.session_id));
+                Ok(typed_into_its_tab(session))
+            },
+            |session, _| {
+                let deadline = Instant::now() + std::time::Duration::from_secs(10);
+                while session.session_id == "first"
+                    && !["ready second", "typed codex", "typed grok"]
+                        .iter()
+                        .all(|line| noted(line))
+                {
+                    assert!(Instant::now() < deadline, "{:?}", log.lock().unwrap());
+                    thread::sleep(std::time::Duration::from_millis(10));
+                }
+                note(format!("started {}", session.session_id));
+                Some(Ok(()))
+            },
+        );
+        let log = log.into_inner().unwrap();
+        let at = |line: &str| log.iter().position(|noted| noted == line).unwrap();
+        assert!(at("typed first") < at("started first"));
+        assert!(at("ready second") < at("started first"));
+        assert!(at("started first") < at("typed second"));
+        assert!(at("typed codex") < at("started first"));
+        assert!(at("typed grok") < at("started first"));
+        let started: Vec<(&str, bool)> = reopened
+            .iter()
+            .map(|(session, _, started)| (session.session_id.as_str(), started.is_some()))
+            .collect();
+        assert_eq!(
+            started,
+            [
+                ("first", true),
+                ("codex", false),
+                ("second", true),
+                ("grok", false)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_claude_that_fails_or_never_reports_holds_the_next_only_within_its_bounds() {
+        let silent = StatusStandIn::answering(|_| Ok(true));
+        let typed = std::sync::Mutex::new(Vec::new());
+        let bound = std::time::Duration::from_millis(200);
+        let began = Instant::now();
+        let reopened = reopen_in_turn(
+            vec![
+                sample(crate::tool("claude"), "unreachable"),
+                sample(crate::tool("claude"), "silent"),
+                sample(crate::tool("claude"), "next"),
+            ],
+            |session, ready| {
+                if session.session_id == "unreachable" {
+                    anyhow::bail!("typing into a Rex terminal timed out after 30s");
+                }
+                ready();
+                typed
+                    .lock()
+                    .unwrap()
+                    .push((session.session_id.clone(), began.elapsed()));
+                Ok(typed_into_its_tab(session))
+            },
+            |session, reopened| {
+                await_start(&silent, session, reopened, |_| Ok(7), bound)
+                    .map(|started| started.map(drop))
+            },
+        );
+        let typed = typed.into_inner().unwrap();
+        assert_eq!(typed[0].0, "silent");
+        assert_eq!(typed[1].0, "next");
+        assert!(typed[1].1.checked_sub(typed[0].1).unwrap() >= bound);
+        assert!(began.elapsed() < 2 * bound + std::time::Duration::from_secs(1));
+        assert!(reopened[0].1.is_err() && reopened[0].2.is_none());
+        assert!(
+            reopened[1..]
+                .iter()
+                .all(|(_, _, started)| matches!(started, Some(Ok(()))))
+        );
     }
 
     struct UnansweringTerminal;
@@ -3778,7 +4081,7 @@ mod tests {
         fn launch(&self) -> Result<()> {
             Ok(())
         }
-        fn run_in_named_tab(&self, _: &str, _: &str) -> Result<NamedTab> {
+        fn run_in_named_tab(&self, _: &str, _: &str, _: &dyn Fn()) -> Result<NamedTab> {
             anyhow::bail!("finding the Rex app timed out after 5s")
         }
     }
@@ -4288,7 +4591,7 @@ mod tests {
             ..TabsStandIn::default()
         };
         assert_eq!(
-            open_restored_tab(&terminal, &session, "resume").unwrap(),
+            open_restored_tab(&terminal, &session, "resume", &|| ()).unwrap(),
             Reopened::InATab(Some("block:1".to_string()))
         );
         assert_eq!(*terminal.asked.borrow(), ["block:1"]);
@@ -4301,7 +4604,7 @@ mod tests {
         let mut focus = FocusReturn::default();
         for _ in 0..2 {
             focus.note(&terminal);
-            open_restored_tab(&terminal, &session, "resume").unwrap();
+            open_restored_tab(&terminal, &session, "resume", &|| ()).unwrap();
         }
         focus.give_back(&terminal).unwrap();
         assert_eq!(
@@ -4331,7 +4634,7 @@ mod tests {
             ..TabsStandIn::default()
         };
         assert_eq!(
-            open_restored_tab(&terminal, &session, "resume").unwrap(),
+            open_restored_tab(&terminal, &session, "resume", &|| ()).unwrap(),
             Reopened::TabClosed
         );
         assert_eq!(*terminal.asked.borrow(), ["block:1"]);
@@ -4359,7 +4662,7 @@ mod tests {
             ..TabsStandIn::default()
         };
         assert_eq!(
-            open_restored_tab(&terminal, &session, "resume").unwrap(),
+            open_restored_tab(&terminal, &session, "resume", &|| ()).unwrap(),
             Reopened::InATab(Some("block:opened".to_string()))
         );
         assert_eq!(
@@ -4386,7 +4689,7 @@ mod tests {
         let mut session = sample(crate::tool("claude"), "abc");
         session.terminal_tab = Some(rex_tab());
         let terminal = TabsStandIn::default();
-        open_restored_tab(&terminal, &session, "resume").unwrap();
+        open_restored_tab(&terminal, &session, "resume", &|| ()).unwrap();
         assert_eq!(
             *terminal.asked.borrow(),
             ["block:1", "new tab beside block:1"]
@@ -4394,7 +4697,7 @@ mod tests {
 
         session.terminal_tab = None;
         let terminal = TabsStandIn::default();
-        open_restored_tab(&terminal, &session, "resume").unwrap();
+        open_restored_tab(&terminal, &session, "resume", &|| ()).unwrap();
         assert_eq!(*terminal.asked.borrow(), ["new tab"]);
     }
 
@@ -4719,7 +5022,7 @@ mod tests {
             ..TabsStandIn::default()
         };
         assert_eq!(
-            open_restored_tab(&terminal, &session, "resume").unwrap(),
+            open_restored_tab(&terminal, &session, "resume", &|| ()).unwrap(),
             Reopened::InATab(Some("block:opened".to_string()))
         );
     }

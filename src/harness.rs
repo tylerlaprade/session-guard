@@ -334,6 +334,7 @@ pub struct Harness {
     /// against the executable name when the harness needs nothing cleverer.
     pub identifies_process: Option<fn(&ProcInfo) -> bool>,
     /// Printed after a successful hook install, when the harness needs a word.
+    pub asks_for_status_once: Option<&'static str>,
     pub install_note: Option<&'static str>,
     /// Restores into the background while the terminal cannot take a tab.
     pub background: Option<Background>,
@@ -381,6 +382,7 @@ pub static HARNESSES: &[Harness] = &[
         session_id_from_process: Some(crate::scan::claude_session_id_from_process),
         discover_process: None,
         is_unused_spare: Some(crate::scan::claude_is_unused_spare),
+        asks_for_status_once: Some("claude-code"),
         install_note: None,
         background: Some(Background {
             resume: "claude --bg --resume {session_id}",
@@ -438,6 +440,7 @@ pub static HARNESSES: &[Harness] = &[
         session_id_from_process: None,
         discover_process: Some(crate::codex_server::resumed_session),
         is_unused_spare: None,
+        asks_for_status_once: None,
         install_note: Some(
             "Codex asks once to trust new or changed hooks on the next interactive launch; they do not run until approved.",
         ),
@@ -482,6 +485,7 @@ pub static HARNESSES: &[Harness] = &[
         session_id_from_process: None,
         discover_process: None,
         is_unused_spare: None,
+        asks_for_status_once: None,
         install_note: Some(
             "Grok's shared leader does not expose a verified terminal owner; only direct interactive processes register for terminal recovery.",
         ),
@@ -522,6 +526,7 @@ pub static HARNESSES: &[Harness] = &[
         session_id_from_process: None,
         discover_process: None,
         is_unused_spare: None,
+        asks_for_status_once: None,
         install_note: None,
         background: None,
     },
@@ -568,6 +573,7 @@ pub static HARNESSES: &[Harness] = &[
         session_id_from_process: None,
         discover_process: None,
         is_unused_spare: None,
+        asks_for_status_once: None,
         install_note: Some("Muse Code reloads its hooks when a session starts or resumes."),
         background: None,
     },
@@ -620,6 +626,7 @@ pub static HARNESSES: &[Harness] = &[
         session_id_from_process: None,
         discover_process: None,
         is_unused_spare: None,
+        asks_for_status_once: None,
         install_note: None,
         background: None,
     },
@@ -986,6 +993,7 @@ pub static EDITOR: Harness = Harness {
     session_id_from_process: None,
     discover_process: None,
     is_unused_spare: None,
+    asks_for_status_once: None,
     install_note: None,
     background: None,
 };

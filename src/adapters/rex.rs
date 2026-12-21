@@ -23,6 +23,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const FIND_APP_TIMEOUT: Duration = Duration::from_secs(5);
 const PROMPT_WAIT: Duration = Duration::from_secs(5);
 const PROMPT_POLL: Duration = Duration::from_millis(200);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(1);
 const ERASE_LINE: char = '\u{15}';
 
 pub struct Rex;
@@ -461,6 +462,50 @@ fn resumes(reply: &str, session_id: &str) -> Result<bool> {
     }))
 }
 
+#[derive(Deserialize)]
+struct StatusRecords {
+    records: Vec<StatusRecord>,
+}
+
+#[derive(Deserialize)]
+struct StatusRecord {
+    app: Option<String>,
+    owner: Option<StatusOwner>,
+}
+
+#[derive(Deserialize)]
+struct StatusOwner {
+    pid: i32,
+}
+
+fn has_reported(reply: &str, program: i32, app: &str) -> Result<bool> {
+    let listed: StatusRecords =
+        serde_json::from_str(reply).context("Rex's status records are not readable")?;
+    Ok(listed.records.iter().any(|record| {
+        record.app.as_deref() == Some(app)
+            && record
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.pid == program)
+    }))
+}
+
+fn wait_for_prompt(rex: &Path, block: &str) -> Result<bool> {
+    let deadline = Instant::now() + PROMPT_WAIT;
+    loop {
+        let Some(at_prompt) = block_at_prompt(rex, block) else {
+            return Ok(false);
+        };
+        if at_prompt? {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        thread::sleep(PROMPT_POLL);
+    }
+}
+
 fn block_at_prompt(rex: &Path, block: &str) -> Option<Result<bool>> {
     let mut call = rex_command(rex);
     call.args(["block", "call", "-b", block, "process"]);
@@ -549,26 +594,29 @@ impl TerminalAdapter for Rex {
 
     // A shell Rex just brought back may still be starting, and what it runs from
     // its startup files looks like work at the prompt, so a busy one gets a moment.
-    fn run_in_named_tab(&self, tab: &str, command: &str) -> Result<NamedTab> {
+    fn run_in_named_tab(&self, tab: &str, command: &str, ready: &dyn Fn()) -> Result<NamedTab> {
         let rex = executable()?;
         wait_for_server(&rex)?;
         if session_holding(&rex, tab)?.is_none() {
             return Ok(NamedTab::Closed);
         }
-        let deadline = Instant::now() + PROMPT_WAIT;
-        loop {
-            let Some(at_prompt) = block_at_prompt(&rex, tab) else {
-                return Ok(NamedTab::Unavailable);
-            };
-            if at_prompt? {
-                send(&rex, tab, &format!("{ERASE_LINE}{command}\n"))?;
-                return Ok(NamedTab::Ran);
-            }
-            if Instant::now() >= deadline {
-                return Ok(NamedTab::Unavailable);
-            }
-            thread::sleep(PROMPT_POLL);
+        if !wait_for_prompt(&rex, tab)? {
+            return Ok(NamedTab::Unavailable);
         }
+        ready();
+        if !wait_for_prompt(&rex, tab)? {
+            return Ok(NamedTab::Unavailable);
+        }
+        send(&rex, tab, &format!("{ERASE_LINE}{command}\n"))?;
+        Ok(NamedTab::Ran)
+    }
+
+    fn awaits_status_from(&self, tab: &str, program: i32, app: &str) -> Result<bool> {
+        let rex = executable()?;
+        let mut call = rex_command(&rex);
+        call.args(["block", "call", "-b", tab, "program_status"]);
+        let reply = run_capture_timeout(&mut call, "reading Rex's status records", STATUS_TIMEOUT)?;
+        Ok(!has_reported(&reply, program, app)?)
     }
 }
 
@@ -971,5 +1019,44 @@ esac
         assert!(!at_prompt(&foreground(r#"{"pid":1}"#)).unwrap());
         assert!(!at_prompt(&foreground("null")).unwrap());
         assert!(at_prompt("not json").is_err());
+    }
+
+    #[test]
+    fn a_program_has_reported_only_by_a_record_of_its_app_that_it_owns() {
+        let records = |records: &str| format!(r#"{{"records":[{records}]}}"#);
+        let record = |app: &str, owner: &str| {
+            format!(
+                r#"{{"state":"idle","app":"{app}","effective_app":"{app}","updated_at":"2026-12-21T16:00:00-05:00","owner":{owner}}}"#
+            )
+        };
+        let owned_by = |pid: i32| format!(r#"{{"pid":{pid},"name":"claude"}}"#);
+        assert!(
+            has_reported(
+                &records(&record("claude-code", &owned_by(7))),
+                7,
+                "claude-code"
+            )
+            .unwrap()
+        );
+        assert!(
+            !has_reported(
+                &records(&record("claude-code", &owned_by(8))),
+                7,
+                "claude-code"
+            )
+            .unwrap()
+        );
+        assert!(!has_reported(&records(&record("codex", &owned_by(7))), 7, "claude-code").unwrap());
+        assert!(!has_reported(&records(&record("claude-code", "null")), 7, "claude-code").unwrap());
+        assert!(
+            !has_reported(
+                &records(r#"{"id":"build","state":"working","updated_at":"2026-12-21T16:00:00-05:00","owner":{"pid":7,"name":"claude"}}"#),
+                7,
+                "claude-code"
+            )
+            .unwrap()
+        );
+        assert!(!has_reported(&records(""), 7, "claude-code").unwrap());
+        assert!(has_reported("not json", 7, "claude-code").is_err());
     }
 }
