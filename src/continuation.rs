@@ -283,7 +283,7 @@ fn claude_owes_a_reply(record: &SessionRecord) -> bool {
 
 /// The first verdict `judge` reaches on a JSON-lines file read from its end,
 /// so a long file costs only the lines after the deciding one.
-fn judge_backward<T>(
+pub(crate) fn judge_backward<T>(
     path: &std::path::Path,
     judge: impl Fn(&serde_json::Value) -> Option<T>,
 ) -> Option<T> {

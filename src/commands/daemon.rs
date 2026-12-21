@@ -1458,7 +1458,8 @@ fn start_in_background(
     })?;
     let mut command = background
         .resume
-        .replace("{session_id}", &shell_quote(&session.session_id));
+        .replace("{session_id}", &shell_quote(&session.session_id))
+        + &resume_flags(session);
     if let Some(prompt) = &prompt {
         command.push(' ');
         command.push_str(&shell_quote(prompt));
@@ -3192,6 +3193,15 @@ pub(crate) fn resume_command(session: &SessionRecord) -> String {
         .resume
         .replace("{session_id}", &shell_quote(&session.session_id))
         .replace("{command}", &command.join(" "))
+        + &resume_flags(session)
+}
+
+fn resume_flags(session: &SessionRecord) -> String {
+    session
+        .tool
+        .spec()
+        .resume_flags
+        .map_or_else(String::new, |flags| flags(session))
 }
 
 /// The tab that was in view first, then where each session's tab sat among the
@@ -3296,6 +3306,31 @@ mod tests {
             .unwrap();
             assert_eq!(ended.session_id, record.session_id);
         }
+    }
+
+    #[test]
+    fn a_claude_resumes_with_the_family_of_its_last_reply() {
+        let folder = tempfile::tempdir().unwrap();
+        let transcript = folder.path().join("abc.jsonl");
+        fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "assistant", "effort": "high",
+                                   "message": {"model": "claude-opus-4-1"}})
+            ),
+        )
+        .unwrap();
+        let mut session = sample(crate::tool("claude"), "abc");
+        session.transcript_path = Some(transcript);
+        assert_eq!(
+            restore_command(&session, Some(crate::continuation::CONTINUE)),
+            "CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1 claude --resume 'abc' --model 'opus'"
+        );
+        assert_eq!(
+            restore_command(&session, Some("go on")),
+            "claude --resume 'abc' --model 'opus' 'go on'"
+        );
     }
 
     #[test]

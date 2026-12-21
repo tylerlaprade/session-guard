@@ -12,6 +12,7 @@ mod last_sessions;
 mod lockout;
 mod paths;
 mod process;
+mod resume_model;
 mod scan;
 mod screen;
 mod sessions;

@@ -286,6 +286,14 @@ tabs (Rex, which can type a restore before an earlier one is confirmed),
 and in other terminals by the process starting no earlier than the
 daemon began waiting on that tab. An open tab alone is insufficient.
 
+Claude Code resumes on the newest model of the family its transcript's last
+reply used: `--model opus`, `sonnet`, `haiku` or `fable`. It keeps that reply's
+effort with `--effort` only while the alias still resolves to the same model,
+as the default target in Claude Code's cached model catalog says
+(`provider_alias_targets` in `~/.claude/cache/model-catalog/*-cc.json`). On a
+newer model, that model's own default effort applies. A transcript whose last
+reply names no known model resumes with neither flag.
+
 A session whose tool is already running is never opened again, in any
 terminal. If a tool comes up only after its restore stopped waiting, the
 restore is reported as failed, and the next restore finds the tool's process
