@@ -1,4 +1,5 @@
 use super::{Selection, TerminalAdapter, launch_until_running, run_checked};
+use crate::TerminalKind;
 use crate::process;
 use anyhow::Result;
 use std::path::Path;
@@ -22,7 +23,8 @@ impl TerminalAdapter for Wezterm {
     }
 
     fn is_running(&self) -> bool {
-        process::cli_process_is_running("wezterm-gui") || process::cli_process_is_running("wezterm")
+        process::cli_process_is_running(&TerminalKind::Wezterm.process_name())
+            || process::cli_process_is_running("wezterm")
     }
 
     fn launch(&self) -> Result<()> {

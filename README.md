@@ -44,7 +44,8 @@ Active state is stored in `~/.config/session-guard/active-sessions.json`.
 Cleanly ended sessions are stored by tool and parent shell in
 `~/.config/session-guard/last-sessions.json` so tab-local tools can resume the
 right session. The selected terminal is stored in
-`~/.config/session-guard/terminal`.
+`~/.config/session-guard/terminal`. If you run a build of it under another
+process name, put that name in `~/.config/session-guard/terminal-process`.
 
 ## Recovery Model
 

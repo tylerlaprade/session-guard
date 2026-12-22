@@ -1,4 +1,5 @@
 mod common;
+mod stand_in;
 
 use jiff::{SignedDuration as Age, Timestamp};
 use serde_json::{Value, json};
@@ -9,11 +10,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-
-const SESSION: &str = "5f0c2b48-865f-4829-af1b-7a248d2c2bee";
-// The name the daemon looks for Screen Time's lockout agent by; this Mac's
-// own agent never stands in.
-const AGENT: &str = "sg-test-agent";
 
 // Stands in for `log`. The terminal was locked out before the first daemon
 // started, so the stored log shows that once; a later daemon knows it only
@@ -150,14 +146,6 @@ impl Drop for Screen {
     }
 }
 
-fn stand_in_terminal_path() -> PathBuf {
-    common::example("alacritty")
-}
-
-// The terminal is the oldest process with its name, so two stand-ins running at
-// once would read each other's lockout.
-static ONE_TERMINAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 struct Fixture {
     home: tempfile::TempDir,
     terminal: Option<Child>,
@@ -166,7 +154,9 @@ struct Fixture {
     // the daemon looks for this stand-in instead.
     agent: Option<Child>,
     screen: Screen,
-    _one_terminal: std::sync::MutexGuard<'static, ()>,
+    stand_in_terminal: PathBuf,
+    stand_in_agent: PathBuf,
+    session: String,
 }
 
 impl Drop for Fixture {
@@ -183,8 +173,6 @@ impl Drop for Fixture {
             let _ = agent.kill();
             let _ = agent.wait();
         }
-        // The next fixture finds the terminal by name, so a killed one must be
-        // gone before this one lets go of `ONE_TERMINAL`.
         for (file, group) in [
             ("launcher.pid", true),
             ("stream.pid", false),
@@ -239,9 +227,6 @@ impl Fixture {
     }
 
     fn build(tool: Option<&str>, log: &str, terminal_running: bool, agent_running: bool) -> Self {
-        let one_terminal = ONE_TERMINAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = tempfile::tempdir().unwrap();
         let root = home.path();
         let screen = Screen::new(format!(
@@ -261,18 +246,18 @@ impl Fixture {
             fs::write(bin.join(name), contents).unwrap();
             fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let terminal =
-            terminal_running.then(|| Command::new(stand_in_terminal_path()).spawn().unwrap());
-        let agent = agent_running.then(|| {
-            fs::copy(stand_in_terminal_path(), root.join(AGENT)).unwrap();
-            Command::new(root.join(AGENT)).spawn().unwrap()
-        });
+        let stand_in_terminal = stand_in::own_terminal(root);
+        let stand_in_agent = stand_in_terminal.with_extension("agent");
+        fs::copy(&stand_in_terminal, &stand_in_agent).unwrap();
+        let terminal = terminal_running.then(|| stand_in::start(&stand_in_terminal));
+        let agent = agent_running.then(|| stand_in::start(&stand_in_agent));
+        let session = stand_in::session_id();
 
         let idle_since = Timestamp::now() - Age::from_hours(24);
         fs::write(config.join("terminal"), "alacritty\n").unwrap();
         let sessions = tool.map(|tool| {
             json!({
-                "session_id": SESSION, "tool": tool, "pid": 2_147_483_647,
+                "session_id": session, "tool": tool, "pid": 2_147_483_647,
                 "shell_pid": 2_147_483_646, "directory": root, "session_name": null,
                 "registered_at": idle_since, "last_seen_at": idle_since, "state": "recoverable",
                 "dead_at": idle_since, "restore_pending": true, "transcript_path": null
@@ -294,7 +279,9 @@ impl Fixture {
             daemon: None,
             agent,
             screen,
-            _one_terminal: one_terminal,
+            stand_in_terminal,
+            stand_in_agent,
+            session,
         }
     }
 
@@ -314,9 +301,12 @@ impl Fixture {
             .env("SHELL", "/bin/sh")
             .env("TEST_BINARY", env!("CARGO_BIN_EXE_session-guard"))
             .env("TERMINAL_PID", self.terminal_pid().to_string())
-            .env("STAND_IN", stand_in_terminal_path())
+            .env("STAND_IN", &self.stand_in_terminal)
             .env("ALACRITTY_STAND_IN", common::example("alacritty_command"))
-            .env("SESSION_GUARD_LOCKOUT_AGENT", AGENT)
+            .env(
+                "SESSION_GUARD_LOCKOUT_AGENT",
+                self.stand_in_agent.file_name().unwrap(),
+            )
             .env("SESSION_GUARD_SCREEN_NOTICES", &self.screen.notices)
             .env(
                 "PATH",
@@ -330,7 +320,7 @@ impl Fixture {
     }
 
     fn start_agent(&mut self) {
-        self.agent = Some(Command::new(self.root().join(AGENT)).spawn().unwrap());
+        self.agent = Some(stand_in::start(&self.stand_in_agent));
     }
 
     fn stop_agent(&mut self) {
@@ -520,7 +510,7 @@ fn a_claude_session_resumes_in_the_background_and_gets_its_tab_after_the_lockout
         fixture.daemon_log().contains("Resumed 1 in the background")
     });
     let claude_args = || fs::read_to_string(fixture.root().join("claude.args")).unwrap_or_default();
-    assert!(claude_args().contains(&format!("--bg --resume {SESSION}")));
+    assert!(claude_args().contains(&format!("--bg --resume {}", fixture.session)));
     assert_eq!(fixture.record()["attach_after_lockout"], true);
     assert_eq!(fixture.record()["attach_keeps_selection"], false);
     assert_eq!(fixture.record()["state"], "active");
@@ -540,7 +530,7 @@ fn a_claude_session_resumes_in_the_background_and_gets_its_tab_after_the_lockout
 
     fs::write(fixture.root().join("lift"), "").unwrap();
     fixture.wait_for("the attach tab", || {
-        claude_args().contains(&format!("attach {}", &SESSION[..8]))
+        claude_args().contains(&format!("attach {}", &fixture.session[..8]))
     });
     fixture.wait_for("the attach flag to clear", || {
         fixture.record()["attach_after_lockout"] == false
@@ -559,12 +549,12 @@ fn a_claude_session_resumes_in_the_background_and_gets_its_tab_after_the_lockout
 fn attach_after_lockout_marks_the_one_session_its_prefix_names() {
     let fixture = Fixture::new("claude");
     let too_short = fixture
-        .command(&["attach-after-lockout", &SESSION[..6]])
+        .command(&["attach-after-lockout", &fixture.session[..6]])
         .output()
         .unwrap();
     assert!(!too_short.status.success());
     let marked = fixture
-        .command(&["attach-after-lockout", &SESSION[..8]])
+        .command(&["attach-after-lockout", &fixture.session[..8]])
         .output()
         .unwrap();
     assert!(
@@ -580,7 +570,7 @@ fn attach_after_lockout_marks_the_one_session_its_prefix_names() {
 fn attach_after_lockout_refuses_a_tool_without_a_background_mode() {
     let fixture = Fixture::new("codex");
     let refused = fixture
-        .command(&["attach-after-lockout", &SESSION[..8]])
+        .command(&["attach-after-lockout", &fixture.session[..8]])
         .output()
         .unwrap();
     assert!(!refused.status.success());
@@ -643,7 +633,7 @@ fn behind_a_locked_screen_claude_resumes_in_the_background_and_gets_its_tab_on_u
     fixture.wait_for("--wait to return", || waiter.try_wait().unwrap().is_some());
     assert_eq!(waiter.wait().unwrap().code(), Some(0));
     fixture.wait_for("the attach tab", || {
-        claude_args().contains(&format!("attach {}", &SESSION[..8]))
+        claude_args().contains(&format!("attach {}", &fixture.session[..8]))
     });
     fixture.wait_for("the attach flag to clear", || {
         fixture.record()["attach_after_lockout"] == false
@@ -920,7 +910,7 @@ fn a_terminal_launched_by_anyone_else_waits_for_the_answer_after_its_check_in() 
             .is_some_and(|state| state["seed"] != "Reading")
     });
 
-    fixture.terminal = Some(Command::new(stand_in_terminal_path()).spawn().unwrap());
+    fixture.terminal = Some(stand_in::start(&fixture.stand_in_terminal));
     assert!(deciding(&fixture.lockout()));
     fixture.emit("1", &requested());
     fixture.emit("2", &checkin_line(fixture.terminal_pid()));
@@ -940,7 +930,7 @@ fn a_terminal_launched_by_anyone_else_waits_for_the_answer_after_its_check_in() 
 
     let mut unlocked = fixture
         .terminal
-        .replace(Command::new(stand_in_terminal_path()).spawn().unwrap())
+        .replace(stand_in::start(&fixture.stand_in_terminal))
         .unwrap();
     unlocked.kill().unwrap();
     unlocked.wait().unwrap();
@@ -1073,7 +1063,7 @@ fn a_terminal_already_starting_when_its_launch_is_watched_is_followed_from_its_c
     fixture.wait_for("the launch stream", || {
         fixture.pid_in("launch-stream.pid").is_some_and(alive)
     });
-    fixture.terminal = Some(Command::new(stand_in_terminal_path()).spawn().unwrap());
+    fixture.terminal = Some(stand_in::start(&fixture.stand_in_terminal));
     fs::remove_file(fixture.root().join("hold-banner")).unwrap();
     fixture.wait_for("the launch stream to close", || {
         !fixture.pid_in("launch-stream.pid").is_some_and(alive)
@@ -1161,7 +1151,7 @@ fn a_policy_request_open_at_a_check_in_is_no_launches_in_either_order() {
     for (round, policy_answered_first) in [("a", true), ("b", false)] {
         if let Some(mut previous) = fixture
             .terminal
-            .replace(Command::new(stand_in_terminal_path()).spawn().unwrap())
+            .replace(stand_in::start(&fixture.stand_in_terminal))
         {
             previous.kill().unwrap();
             previous.wait().unwrap();
@@ -1201,7 +1191,7 @@ fn an_agent_that_exits_takes_its_open_requests_with_it() {
     fixture.start_agent();
     thread::sleep(Duration::from_millis(1500));
 
-    fixture.terminal = Some(Command::new(stand_in_terminal_path()).spawn().unwrap());
+    fixture.terminal = Some(stand_in::start(&fixture.stand_in_terminal));
     fixture.emit("2", &checkin_line(fixture.terminal_pid()));
     fixture.emit("3", &requested());
     fixture.emit("4", &answered());

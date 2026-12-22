@@ -1,4 +1,5 @@
 mod common;
+mod stand_in;
 
 use jiff::{SignedDuration as Age, Timestamp};
 use serde_json::{Value, json};
@@ -7,10 +8,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-
-// The daemon takes the oldest process named like the terminal for it, so two
-// tests' stand-ins running at once would stand in for each other.
-static ONE_TERMINAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct Daemon {
     child: Child,
@@ -132,7 +129,8 @@ fn run_startup(
     fs::copy(common::example("alacritty"), bin.join(tool)).unwrap();
     let now = Timestamp::now();
     let idle_since = now - Age::from_hours(72);
-    let session = "7a248d2c-865f-4829-af1b-2bee5f0c2b48";
+    let session = stand_in::session_id();
+    let session = session.as_str();
     let transcript_path = home
         .join(".claude/projects/project")
         .join(format!("{session}.jsonl"));
@@ -189,12 +187,7 @@ fn run_startup(
     }
     fake_mac_tools(&bin);
     let spawn = || spawn_daemon(home, &bin, session);
-    let stand_in = common::example("alacritty");
-    let _one_terminal = ONE_TERMINAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    fs::copy(stand_in, home.join("ghostty")).unwrap();
-    let terminal = Command::new(home.join("ghostty")).spawn().unwrap();
+    let terminal = stand_in::start(&stand_in::own_terminal(home));
     let mut daemon = Daemon {
         child: spawn(),
         launcher_pid: home.join("launcher.pid"),
@@ -248,13 +241,17 @@ fn run_startup(
 
 #[test]
 fn three_day_idle_sessions_restore_without_provider_hooks() {
-    for tool in ["codex", "claude", "grok", "opencode"] {
-        assert!(
-            run_startup("previous-boot", tool, false, true, Transcript::Unreported)
-                .0
-                .contains("Restored 1 sessions")
-        );
-    }
+    thread::scope(|tools| {
+        for tool in ["codex", "claude", "grok", "opencode"] {
+            tools.spawn(move || {
+                assert!(
+                    run_startup("previous-boot", tool, false, true, Transcript::Unreported)
+                        .0
+                        .contains("Restored 1 sessions")
+                );
+            });
+        }
+    });
 }
 
 #[test]
@@ -351,8 +348,10 @@ fn a_session_already_running_is_owned_and_a_restore_that_never_came_up_is_report
     fake_mac_tools(&bin);
     // Off the daemon's PATH, so a resume the daemon types starts no tool.
     fs::copy(common::example("alacritty"), parked.join("codex")).unwrap();
-    let running = "4f0c9a5e-1d2b-4c3a-9e8f-7a6b5c4d3e21";
-    let never_came_up = "9b1e7d3c-5a4f-4e2d-8c1b-0f9e8d7c6b54";
+    let running = stand_in::session_id();
+    let running = running.as_str();
+    let never_came_up = stand_in::session_id();
+    let never_came_up = never_came_up.as_str();
     let codex = Parked(
         Command::new(parked.join("codex"))
             .args(["resume", running])
@@ -379,14 +378,11 @@ fn a_session_already_running_is_owned_and_a_restore_that_never_came_up_is_report
         json!({"timestamp": Timestamp::now(), "boot_id": "previous-boot"}).to_string(),
     )
     .unwrap();
-    let _one_terminal = ONE_TERMINAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    fs::copy(common::example("alacritty"), home.join("ghostty")).unwrap();
+    let terminal = stand_in::start(&stand_in::own_terminal(home));
     let _daemon = Daemon {
         child: spawn_daemon(home, &bin, never_came_up),
         launcher_pid: home.join("launcher.pid"),
-        terminal: Some(Command::new(home.join("ghostty")).spawn().unwrap()),
+        terminal: Some(terminal),
     };
     let deadline = Instant::now() + Duration::from_secs(30);
     let log = loop {
@@ -507,8 +503,10 @@ fn rex_confirms_each_tool_in_the_tab_it_was_typed_into_however_long_its_wait_cam
     let blocks = ["block:awaited-first", "block:awaited-second"];
     fake_rex(&bin, &parked, &blocks);
     fs::copy(common::example("alacritty"), parked.join("codex")).unwrap();
-    let never_came_up = "2c6d8e1f-3b4a-4f5e-9d0c-1a2b3c4d5e6f";
-    let came_up_at_once = "8e7d6c5b-4a39-4281-b7c6-d5e4f3a2b1c0";
+    let never_came_up = stand_in::session_id();
+    let never_came_up = never_came_up.as_str();
+    let came_up_at_once = stand_in::session_id();
+    let came_up_at_once = came_up_at_once.as_str();
     let idle_since = Timestamp::now() - Age::from_hours(72);
     let record = |session: &str, tool: &str, block: &str| {
         json!({
@@ -594,8 +592,10 @@ fn rex_types_each_claude_once_the_one_before_has_reported_its_status() {
     let blocks = ["block:reports", "block:silent"];
     fake_rex(&bin, &parked, &blocks);
     fs::copy(common::example("alacritty"), parked.join("claude")).unwrap();
-    let reports = "3f1e2d4c-5b6a-4798-8a1b-2c3d4e5f6a7b";
-    let silent = "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d";
+    let reports = stand_in::session_id();
+    let reports = reports.as_str();
+    let silent = stand_in::session_id();
+    let silent = silent.as_str();
     let idle_since = Timestamp::now() - Age::from_hours(72);
     let record = |session: &str, block: &str| {
         json!({
@@ -691,11 +691,7 @@ impl Tab {
         use std::os::unix::process::CommandExt;
 
         let mut shell = Command::new("/bin/sh")
-            .args([
-                "-c",
-                r#""$1" & tool=$!; echo "$tool"; wait "$tool"; read -r line"#,
-                "tab",
-            ])
+            .args(["-c", r#""$1" --announce & wait $!; read -r line"#, "tab"])
             .arg(tool)
             .env_remove("REX_SERVER")
             .env("REX_BLOCK", block)
@@ -750,8 +746,10 @@ fn register_in_tab(root: &std::path::Path, session: &str, tab: &Tab) {
 
 #[test]
 fn a_crash_whose_tab_then_closes_reopens_in_a_new_tab_while_a_closed_tab_stays_closed() {
-    const CRASHED: &str = "8e2f4a10-3c6d-4b7e-a1f2-0d9c8b7a6e5f";
-    const CLOSED: &str = "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f";
+    let crashed_session = stand_in::session_id();
+    let crashed_session = crashed_session.as_str();
+    let closed_session = stand_in::session_id();
+    let closed_session = closed_session.as_str();
     let home = tempfile::tempdir().unwrap();
     let root = home.path();
     let config = root.join(".config/session-guard");
@@ -761,18 +759,23 @@ fn a_crash_whose_tab_then_closes_reopens_in_a_new_tab_while_a_closed_tab_stays_c
     fs::write(config.join("terminal"), "rex\n").unwrap();
     fake_mac_tools(&bin);
     fake_rex(&bin, &bin, &["block:closed", "block:crashed"]);
-    let _one_terminal = ONE_TERMINAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fs::write(
+        config.join("terminal-process"),
+        format!(
+            "{}/rex server.\n",
+            root.file_name().unwrap().to_string_lossy()
+        ),
+    )
+    .unwrap();
     fs::copy(common::example("alacritty"), bin.join("claude")).unwrap();
     fs::copy(common::example("alacritty"), root.join("Rex Server.test")).unwrap();
     let _terminal = Parked(Command::new(root.join("Rex Server.test")).spawn().unwrap());
     let mut closed = Tab::open(&common::example("alacritty"), "block:closed");
     let mut crashed = Tab::open(&common::example("alacritty"), "block:crashed");
-    register_in_tab(root, CLOSED, &closed);
-    register_in_tab(root, CRASHED, &crashed);
+    register_in_tab(root, closed_session, &closed);
+    register_in_tab(root, crashed_session, &crashed);
     let _daemon = Daemon {
-        child: spawn_daemon(root, &bin, CRASHED),
+        child: spawn_daemon(root, &bin, crashed_session),
         launcher_pid: root.join("launcher.pid"),
         terminal: None,
     };
@@ -801,7 +804,7 @@ fn a_crash_whose_tab_then_closes_reopens_in_a_new_tab_while_a_closed_tab_stays_c
         &daemon_log,
         &|| {
             daemon_log().contains(&format!(
-                "claude {CRASHED} killed by signal 9: its shell is not back at its prompt"
+                "claude {crashed_session} killed by signal 9: its shell is not back at its prompt"
             ))
         },
     );
@@ -819,10 +822,10 @@ fn a_crash_whose_tab_then_closes_reopens_in_a_new_tab_while_a_closed_tab_stays_c
     });
 
     let typed = fs::read_to_string(root.join("typed")).unwrap();
-    assert!(typed.contains(CRASHED), "{typed}");
-    assert!(!typed.contains(CLOSED), "{typed}");
+    assert!(typed.contains(crashed_session), "{typed}");
+    assert!(!typed.contains(closed_session), "{typed}");
     assert!(daemon_log().contains(&format!(
-        "claude {CLOSED} killed by signal 9: its tab was already gone"
+        "claude {closed_session} killed by signal 9: its tab was already gone"
     )));
     assert!(
         Command::new(env!("CARGO_BIN_EXE_session-guard"))
@@ -838,6 +841,6 @@ fn a_crash_whose_tab_then_closes_reopens_in_a_new_tab_while_a_closed_tab_stays_c
         &|| daemon_log().contains("manual restore --all: Restored 1 sessions"),
     );
     let typed = fs::read_to_string(root.join("typed")).unwrap();
-    assert_eq!(typed.matches(CLOSED).count(), 1, "{typed}");
-    assert_eq!(typed.matches(CRASHED).count(), 1, "{typed}");
+    assert_eq!(typed.matches(closed_session).count(), 1, "{typed}");
+    assert_eq!(typed.matches(crashed_session).count(), 1, "{typed}");
 }

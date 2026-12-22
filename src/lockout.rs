@@ -352,7 +352,7 @@ pub fn lockout(terminal: TerminalKind) -> Lockout {
 
 /// The terminal app itself: its own helper processes start after it does.
 fn current_instance(terminal: TerminalKind) -> Option<Instance> {
-    process::pids_named_ignoring_case(terminal.process_name())
+    process::pids_named_ignoring_case(&terminal.process_name())
         .into_iter()
         .filter_map(|pid| Instance::of(pid).ok())
         .min_by_key(|instance| process::parse_identity(&instance.started))

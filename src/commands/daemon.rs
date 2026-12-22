@@ -691,7 +691,7 @@ pub fn restore_once(mode: RestoreMode<'_>) -> Result<RestoreSummary> {
                 && crashed_out_of_its_tab(
                     session,
                     &processes,
-                    terminal_executable(session, terminal),
+                    terminal_executable(session, terminal).as_deref(),
                 )
         }),
         RestoreMode::Startup | RestoreMode::All | RestoreMode::Manual | RestoreMode::Held => true,
@@ -726,7 +726,7 @@ pub fn restore_once(mode: RestoreMode<'_>) -> Result<RestoreSummary> {
                 && ending_verdict(
                     &session,
                     &processes,
-                    terminal_executable(&session, terminal),
+                    terminal_executable(&session, terminal).as_deref(),
                 ) == EndingVerdict::Retire
             {
                 remember(&last_sessions_path, &session)?;
@@ -1341,7 +1341,7 @@ fn terminal_of(session: &SessionRecord, configured: Option<TerminalKind>) -> Opt
 pub(crate) fn terminal_executable(
     session: &SessionRecord,
     configured: Option<TerminalKind>,
-) -> Option<&'static str> {
+) -> Option<String> {
     terminal_of(session, configured).map(TerminalKind::process_name)
 }
 
@@ -1877,8 +1877,10 @@ enum CrashRecovery {
 fn tab_after_sigkill(session: &SessionRecord, kind: Option<TerminalKind>) -> Result<CrashRecovery> {
     let processes = ProcessSnapshot::capture()?;
     if kind.is_some_and(|kind| {
-        !processes
-            .instance_running_since(kind.process_name(), session.shell_pid_started_at.as_deref())
+        !processes.instance_running_since(
+            &kind.process_name(),
+            session.shell_pid_started_at.as_deref(),
+        )
     }) {
         return Ok(CrashRecovery::TerminalReturn);
     }
@@ -2223,7 +2225,7 @@ fn restart_crashed_terminals(
     let configured = configured_terminal().ok();
     let sessions = sessions::read_sessions(&paths::sessions_file()?)?;
     for terminal in terminals_in_use(configured, &sessions) {
-        if let Some(pid) = processes.instance_pid(terminal.process_name())
+        if let Some(pid) = processes.instance_pid(&terminal.process_name())
             && restarts.running(terminal, pid)
             && !exits.watch(pid)
         {
@@ -2281,9 +2283,9 @@ fn terminal_returned_with_victims(
     let mut found = false;
     for terminal in terminals {
         let watch = watches.entry(terminal).or_default();
-        watch.instance_pid = processes.instance_pid(terminal.process_name());
+        watch.instance_pid = processes.instance_pid(&terminal.process_name());
         if let Some(started_at) = watch.relaunched(
-            &processes.instance_starts(terminal.process_name()),
+            &processes.instance_starts(&terminal.process_name()),
             now,
             terminal.ready_when_it_answers() || (tab_offered && configured == Some(terminal)),
         ) {
@@ -2450,7 +2452,7 @@ fn settle_endings_at(
             match ending_verdict(
                 &session,
                 &processes,
-                terminal_executable(&session, terminal),
+                terminal_executable(&session, terminal).as_deref(),
             ) {
                 EndingVerdict::Retire => {
                     remember(last_sessions_path, &session)?;
@@ -2480,7 +2482,7 @@ fn release_closed_tabs(processes: &ProcessSnapshot) -> Result<usize> {
         closed_under_running_terminal(
             session,
             processes,
-            terminal_executable(session, terminal),
+            terminal_executable(session, terminal).as_deref(),
             now,
         )
     };
@@ -2509,7 +2511,11 @@ fn unattempted_crashes(
     let mut pending = HashMap::new();
     for session in sessions::read_sessions(&paths::sessions_file()?)? {
         if let Some(pid) = session.pid
-            && crashed_out_of_its_tab(&session, processes, terminal_executable(&session, terminal))
+            && crashed_out_of_its_tab(
+                &session,
+                processes,
+                terminal_executable(&session, terminal).as_deref(),
+            )
         {
             pending.insert(session.session_id, pid);
         }
@@ -2712,7 +2718,7 @@ fn record_tab_positions(processes: &ProcessSnapshot) -> Result<()> {
         return Ok(());
     };
     if processes
-        .instance_starts(terminal.process_name())
+        .instance_starts(&terminal.process_name())
         .is_empty()
     {
         return Ok(());
@@ -3397,12 +3403,13 @@ mod tests {
     #[test]
     fn a_restore_finds_the_process_it_started_by_its_exact_command() {
         let mut editor = sample(Tool::editor(), "sleep-1");
+        let length = unique_sleep_seconds(1);
         let typed_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
         let mut started = std::process::Command::new("/bin/sleep")
-            .arg("29.5")
+            .arg(&length)
             .spawn()
             .unwrap();
-        editor.command = Some(vec!["/bin/sleep".into(), "29.5".into()]);
+        editor.command = Some(vec!["/bin/sleep".into(), length]);
         let listed = process::list_processes().unwrap();
         assert_eq!(
             running(&editor, Found::Since(typed_at), &listed),
@@ -3412,6 +3419,10 @@ mod tests {
         assert_eq!(running(&editor, Found::Since(typed_at), &listed), None);
         started.kill().unwrap();
         started.wait().unwrap();
+    }
+
+    fn unique_sleep_seconds(test: u8) -> String {
+        format!("29.{test}{}", std::process::id())
     }
 
     /// Codex resuming a session, as a process the kernel names `codex`:
@@ -3428,7 +3439,7 @@ mod tests {
     #[test]
     fn a_tool_already_running_is_owned_rather_than_reopened() {
         let folder = tempfile::tempdir().unwrap();
-        let mut session = sample(crate::tool("codex"), "29.75");
+        let mut session = sample(crate::tool("codex"), &unique_sleep_seconds(2));
         session.mark_recoverable();
         let mut codex = parked_codex(&folder, &session.session_id);
         assert!(owned_where_it_runs(
@@ -3448,14 +3459,14 @@ mod tests {
 
     #[test]
     fn a_process_that_only_names_the_session_leaves_it_to_its_restore() {
-        let mut session = sample(crate::tool("codex"), "29.625");
+        let mut session = sample(crate::tool("codex"), &unique_sleep_seconds(3));
         session.mark_recoverable();
         let mut namesake = std::process::Command::new("/bin/sleep")
             .arg(&session.session_id)
             .spawn()
             .unwrap();
         let mut editor = sample(Tool::editor(), "sleep-2");
-        editor.command = Some(vec!["/bin/sleep".into(), "29.625".into()]);
+        editor.command = Some(vec!["/bin/sleep".into(), session.session_id.clone()]);
         editor.mark_recoverable();
         let listed = process::list_processes().unwrap();
         assert!(!owned_where_it_runs(&mut session, &listed));
@@ -4219,7 +4230,7 @@ mod tests {
     {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("sessions.json");
-        let mut interrupted = sample(crate::tool("codex"), "29.375");
+        let mut interrupted = sample(crate::tool("codex"), &unique_sleep_seconds(4));
         interrupted.pid = Some(i32::MAX);
         interrupted.pid_started_at = Some("Wed Jan 1 00:00:00 2020".into());
         interrupted.mark_recoverable();

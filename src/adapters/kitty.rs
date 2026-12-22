@@ -1,4 +1,5 @@
 use super::{Selection, TerminalAdapter, launch_until_running, run_checked};
+use crate::TerminalKind;
 use crate::process;
 use anyhow::Result;
 use std::path::Path;
@@ -22,7 +23,7 @@ impl TerminalAdapter for Kitty {
     }
 
     fn is_running(&self) -> bool {
-        process::cli_process_is_running("kitty")
+        process::cli_process_is_running(&TerminalKind::Kitty.process_name())
     }
 
     fn launch(&self) -> Result<()> {

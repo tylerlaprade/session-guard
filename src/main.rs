@@ -167,11 +167,23 @@ impl TerminalKind {
         }
     }
 
+    #[must_use]
+    pub fn process_name(self) -> String {
+        commands::daemon::configured_terminal()
+            .is_ok_and(|configured| configured == self)
+            .then(paths::terminal_process_file)
+            .and_then(Result::ok)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|name| name.trim().to_lowercase())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| self.usual_process_name().to_string())
+    }
+
     /// Executable name as `ps -o comm=` reports it, lowercased. A name holding
     /// a slash is instead a fragment of the path: the Rex app's executable and
     /// the Rex server's share a file name, and only the server holds the tabs.
     #[must_use]
-    pub fn process_name(self) -> &'static str {
+    pub fn usual_process_name(self) -> &'static str {
         match self {
             Self::Ghostty => "ghostty",
             Self::Iterm2 => "iterm2",

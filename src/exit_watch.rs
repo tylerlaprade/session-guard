@@ -129,7 +129,7 @@ fn retire_after_clean_exit(
             && daemon::ending_verdict(
                 record,
                 processes,
-                daemon::terminal_executable(record, terminal),
+                daemon::terminal_executable(record, terminal).as_deref(),
             ) == daemon::EndingVerdict::Retire)
 }
 

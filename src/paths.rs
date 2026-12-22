@@ -26,6 +26,10 @@ pub fn terminal_file() -> Result<PathBuf> {
     Ok(config_dir()?.join("terminal"))
 }
 
+pub fn terminal_process_file() -> Result<PathBuf> {
+    Ok(config_dir()?.join("terminal-process"))
+}
+
 pub fn daemon_log() -> Result<PathBuf> {
     Ok(config_dir()?.join("daemon.log"))
 }
