@@ -1,0 +1,28 @@
+name: Rerun runner failures
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: The id of the failed run
+        required: true
+      attempt:
+        description: The attempt of it that failed
+        required: true
+
+permissions:
+  actions: write
+
+jobs:
+  rerun:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Get the script that tells a runner's failure from a check's
+        run: curl -fsSL -o /tmp/rerun-infrastructure.py https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/scripts/ci/rerun-infrastructure.py
+      - name: Rerun the Mac job when it failed no check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run }}
+          RUN_ATTEMPT: ${{ inputs.attempt }}
+        run: python3 /tmp/rerun-infrastructure.py "$RUN_ID" "$RUN_ATTEMPT"

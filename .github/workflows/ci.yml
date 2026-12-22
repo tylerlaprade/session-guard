@@ -3,45 +3,54 @@ name: CI
 on:
   pull_request:
   push:
+  schedule:
+    - cron: '29 7 * * *'
+
+permissions:
+  contents: read
 
 jobs:
-  # ShellCheck runs on Linux: Homebrew has no Intel macOS bottle of current ShellCheck, so the Intel runner installs an older one.
-  shellcheck:
+  linux:
+    if: ${{ github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - name: Install current ShellCheck
+      - name: Get the code
+        uses: actions/checkout@v7
+      - name: Get Rust for Linux and both kinds of Mac
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy,rustfmt
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Get the current ShellCheck and Biome and the shared lint policy
         run: |
           /home/linuxbrew/.linuxbrew/bin/brew install shellcheck
           echo /home/linuxbrew/.linuxbrew/bin >>"$GITHUB_PATH"
-      - run: curl -fsSL -o "$HOME/.shellcheckrc" https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/.shellcheckrc
-      - run: shellcheck src/grok_register.sh
-
-  test:
-    name: macos-26-intel
-    runs-on: macos-26-intel
-    steps:
-      - uses: actions/checkout@v7
-      # biome.jsonc extends ../../.config/biome, which is ~/.config/biome for a checkout at ~/Code/<repo>.
-      - run: |
+          npm install --global @biomejs/biome@latest
           mkdir -p "$GITHUB_WORKSPACE/../../.config/biome"
           curl -fsSL -o "$GITHUB_WORKSPACE/../../.config/biome/biome.jsonc" https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/.config/biome/biome.jsonc
-      # Biome resolves the OpenCode plugin's solid-js import, which OpenCode supplies at run time, from node_modules.
-      - run: npm ci
-      - run: npx --yes @biomejs/biome@latest check --error-on-warnings
-      - run: brew install --cask ghostty iterm2
-      - run: /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/Ghostty.app /Applications/iTerm.app
-      - name: Compile AppleScript
-        timeout-minutes: 5
+          curl -fsSL -o "$HOME/.shellcheckrc" https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/.shellcheckrc
+          curl -fsSL -o "$HOME/.rustfmt.toml" https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/.rustfmt.toml
+          curl -fsSL -o /tmp/cargo-clippy.py https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/scripts/cargo-clippy.py
+          curl -fsSL -o /tmp/markdown-links.py https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/scripts/markdown-links.py
+      - name: Check the links in the Markdown files
+        run: python3 /tmp/markdown-links.py
+      - name: Check formatting and lint
+        env:
+          CARGO_CLIPPY: python3 /tmp/cargo-clippy.py clippy
+        run: ./check lint
+
+  start-mac:
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start the Mac tests each day, and for a push made without the pre-push check
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          for script in src/app_is_running.applescript src/adapters/*.applescript; do
-            osacompile -o "$RUNNER_TEMP/check.scpt" "$script"
-          done
-      - uses: dtolnay/rust-toolchain@stable
-      - run: curl -fsSL -o "$HOME/.rustfmt.toml" https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/.rustfmt.toml
-      - run: cargo fmt --check
-      - run: cargo check
-      - run: curl -fsSL -o "$RUNNER_TEMP/cargo-clippy.py" https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/scripts/cargo-clippy.py
-      - run: python3 "$RUNNER_TEMP/cargo-clippy.py" clippy --all-targets -- -D warnings
-      - run: cargo test
-      - run: cargo build --release
+          if [ "$GITHUB_EVENT_NAME" = schedule ] || jq -e 'any(.commits[]; .message | contains("Agent-Harness: ") | not)' "$GITHUB_EVENT_PATH"; then
+            gh workflow run mac.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
+          fi

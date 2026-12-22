@@ -1,0 +1,43 @@
+name: Mac
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  mac:
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v7
+      - name: Get Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Get Ghostty and iTerm2, whose dictionaries the AppleScript needs
+        run: |
+          brew install --cask ghostty iterm2
+          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/Ghostty.app /Applications/iTerm.app
+      - name: Check the AppleScript and the tests
+        run: ./check test
+
+  rerun:
+    needs: [mac]
+    if: ${{ always() && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start Rerun runner failures when the Mac job did not pass
+        if: ${{ needs.mac.result != 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+        run: gh workflow run rerun-runner-failures.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f run="$GITHUB_RUN_ID" -f attempt="$GITHUB_RUN_ATTEMPT"

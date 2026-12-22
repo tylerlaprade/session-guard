@@ -1,0 +1,58 @@
+#!/bin/bash
+# Usage: check [lint | test]
+# Checks formatting and lint, the AppleScript and the tests, or only one half. The maintainer's Mac runs it before each
+# push. GitHub runs the lint on Linux, for both kinds of Mac, and the tests on a Mac each day.
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")" || exit
+export CI=true
+failed=0
+run() {
+  echo "--- $*"
+  "$@" || failed=1
+}
+read -ra clippy <<<"${CARGO_CLIPPY:-cargo clippy}"
+
+lint() {
+  local targets=() target
+  [[ $OSTYPE == linux* ]] && targets=(aarch64-apple-darwin x86_64-apple-darwin)
+  run shellcheck check src/grok_register.sh
+  [[ -d node_modules/solid-js ]] || run npm ci
+  run biome check --error-on-warnings
+  run cargo fmt --check
+  for target in ${targets[@]+"${targets[@]}"}; do
+    run "${clippy[@]}" --all-targets --target "$target" -- -D warnings
+  done
+  [[ ${#targets[@]} -gt 0 ]] || run "${clippy[@]}" --all-targets -- -D warnings
+}
+
+compile_applescript() {
+  local script compiled
+  compiled=$(mktemp -d)
+  for script in src/app_is_running.applescript src/adapters/*.applescript; do
+    if [[ $script == */iterm2_* && ! -d /Applications/iTerm.app ]]; then
+      echo "--- $script needs iTerm2, which is not installed here"
+      continue
+    fi
+    run osacompile -o "$compiled/check.scpt" "$script"
+  done
+  rm -r "$compiled"
+}
+
+check_tests() {
+  compile_applescript
+  run cargo test
+}
+
+case ${1:-} in
+  "")
+    lint
+    check_tests
+    ;;
+  lint) lint ;;
+  test) check_tests ;;
+  *)
+    echo "Usage: check [lint | test]" >&2
+    exit 2
+    ;;
+esac
+exit "$failed"
