@@ -387,7 +387,7 @@ fn a_session_already_running_is_owned_and_a_restore_that_never_came_up_is_report
     let deadline = Instant::now() + Duration::from_secs(30);
     let log = loop {
         let log = fs::read_to_string(config.join("daemon.log")).unwrap_or_default();
-        if log.contains("Restored ") {
+        if log.contains(&format!("failed to restore {never_came_up}")) {
             break log;
         }
         assert!(Instant::now() < deadline, "startup did not finish: {log}");
@@ -540,7 +540,7 @@ fn rex_confirms_each_tool_in_the_tab_it_was_typed_into_however_long_its_wait_cam
     let deadline = Instant::now() + Duration::from_secs(40);
     let log = loop {
         let log = fs::read_to_string(config.join("daemon.log")).unwrap_or_default();
-        if log.contains("Restored ") {
+        if log.contains(&format!("failed to restore {never_came_up}")) {
             break log;
         }
         assert!(Instant::now() < deadline, "startup did not finish: {log}");
