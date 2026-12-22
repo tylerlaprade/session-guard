@@ -544,7 +544,7 @@ pub struct ProcessSnapshot {
 impl ProcessSnapshot {
     pub fn capture() -> Result<Self> {
         let output = Command::new("ps")
-            .args(["-axww", "-o", "pid=,lstart=,stat=,tty=,comm="])
+            .args(["-axww", "-o", "pid=,lstart=,stat=,tdev=,comm="])
             .env("LC_ALL", "C")
             .env("TZ", "UTC")
             .output()
@@ -556,6 +556,7 @@ impl ProcessSnapshot {
 
         let mut processes = std::collections::HashMap::new();
         let mut ttys = std::collections::HashMap::new();
+        let mut devices = std::collections::HashMap::new();
         let mut foreground = std::collections::HashSet::new();
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             let mut parts = line.split_whitespace();
@@ -576,11 +577,14 @@ impl ProcessSnapshot {
             if state.contains('+') {
                 foreground.insert(pid);
             }
-            let Some(tty) = parts.next() else {
+            let Some(device) = parts.next() else {
                 continue;
             };
-            if tty != "??" {
-                ttys.insert(pid, format!("/dev/{tty}"));
+            let tty = devices
+                .entry(device.to_string())
+                .or_insert_with(|| terminal_device(device));
+            if let Some(tty) = tty {
+                ttys.insert(pid, tty.clone());
             }
             let comm = parts.collect::<Vec<_>>().join(" ").to_ascii_lowercase();
             processes.insert(pid, (start.join(" "), comm));
@@ -663,6 +667,34 @@ impl ProcessSnapshot {
             .filter_map(|(start, _)| parse_identity(start))
             .collect()
     }
+}
+
+fn terminal_device(device: &str) -> Option<String> {
+    let (major, minor) = device.split_once('/')?;
+    let device = libc::makedev(major.parse().ok()?, minor.parse().ok()?);
+    let mut name = [0_u8; 64];
+    let found = unsafe {
+        devname_r(
+            device,
+            libc::S_IFCHR,
+            name.as_mut_ptr().cast(),
+            i32::try_from(name.len()).ok()?,
+        )
+    };
+    if found.is_null() {
+        return None;
+    }
+    let name = std::ffi::CStr::from_bytes_until_nul(&name).ok()?;
+    Some(format!("/dev/{}", name.to_str().ok()?))
+}
+
+unsafe extern "C" {
+    fn devname_r(
+        device: libc::dev_t,
+        kind: libc::mode_t,
+        name: *mut libc::c_char,
+        length: libc::c_int,
+    ) -> *mut libc::c_char;
 }
 
 fn runs_executable(comm: &str, executable: &str) -> bool {
@@ -1014,10 +1046,7 @@ pub fn app_is_running(app_name: &str) -> bool {
 }
 
 pub fn cli_process_is_running(process_name: &str) -> bool {
-    Command::new("pgrep")
-        .args(["-x", process_name])
-        .status()
-        .is_ok_and(|status| status.success())
+    !pids_named_ignoring_case(process_name).is_empty()
 }
 
 #[cfg(test)]
@@ -1164,6 +1193,33 @@ mod tests {
     }
 
     #[test]
+    fn terminals_are_named_as_ps_names_them() {
+        let output = Command::new("ps")
+            .args(["-axww", "-o", "pid=,lstart=,tty="])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .output()
+            .unwrap();
+        let snapshot = ProcessSnapshot::capture().unwrap();
+        let listed = String::from_utf8(output.stdout).unwrap();
+        let mut compared = 0;
+        for line in listed.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [pid, start @ .., tty] = fields.as_slice() else {
+                panic!("not a process: {line}");
+            };
+            let pid = pid.parse().unwrap();
+            if !snapshot.identity_matches(pid, &start.join(" ")) {
+                continue;
+            }
+            let expected = (*tty != "??").then(|| format!("/dev/{tty}"));
+            assert_eq!(snapshot.tty(pid), expected.as_deref(), "{line}");
+            compared += 1;
+        }
+        assert!(compared > 0);
+    }
+
+    #[test]
     fn a_listener_shared_by_two_processes_has_no_unique_owner() {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
@@ -1213,7 +1269,7 @@ mod tests {
 
     #[test]
     fn the_rex_server_counts_as_the_terminal_and_its_app_does_not() {
-        let server = crate::TerminalKind::Rex.process_name();
+        let server = crate::TerminalKind::Rex.usual_process_name();
         for bundled in [
             "/applications/rex beta.app/contents/helpers/rex server.rex/contents/macos/rex",
             "/users/me/library/application support/com.superlogical.rex/rexserver/versions/1853/rex server.app/contents/macos/rex",
