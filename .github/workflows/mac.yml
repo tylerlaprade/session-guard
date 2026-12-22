@@ -15,6 +15,8 @@ jobs:
   mac:
     runs-on: macos-26-intel
     timeout-minutes: 30
+    outputs:
+      status: ${{ job.status }}
     steps:
       - name: Get the code
         uses: actions/checkout@v7
@@ -29,14 +31,13 @@ jobs:
 
   rerun:
     needs: [mac]
-    if: ${{ always() && github.event_name != 'pull_request' }}
+    if: ${{ always() && github.event_name != 'pull_request' && needs.mac.outputs.status != 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: write
     steps:
       - name: Start Rerun runner failures when the Mac job did not pass
-        if: ${{ needs.mac.result != 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ github.ref_name }}

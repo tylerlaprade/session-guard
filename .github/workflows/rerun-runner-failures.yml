@@ -20,7 +20,7 @@ jobs:
     steps:
       - name: Get the script that tells a runner's failure from a check's
         run: curl -fsSL -o /tmp/rerun-infrastructure.py https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/scripts/ci/rerun-infrastructure.py
-      - name: Rerun the Mac job when it failed no check
+      - name: Rerun the failed job when it failed no check
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ inputs.run }}

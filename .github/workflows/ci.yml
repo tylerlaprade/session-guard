@@ -14,6 +14,8 @@ jobs:
     if: ${{ github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      status: ${{ job.status }}
     steps:
       - name: Get the code
         uses: actions/checkout@v7
@@ -41,7 +43,7 @@ jobs:
         run: ./check lint
 
   start-mac:
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'push' && !contains(github.event.head_commit.message, 'Agent-Harness') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -50,7 +52,18 @@ jobs:
       - name: Start the Mac tests each day, and for a push made without the pre-push check
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "$GITHUB_EVENT_NAME" = schedule ] || jq -e 'any(.commits[]; .message | contains("Agent-Harness: ") | not)' "$GITHUB_EVENT_PATH"; then
-            gh workflow run mac.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
-          fi
+        run: gh workflow run mac.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
+
+  rerun:
+    needs: [linux]
+    if: ${{ always() && github.event_name == 'push' && needs.linux.outputs.status != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start Rerun runner failures when the Linux job did not pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+        run: gh workflow run rerun-runner-failures.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f run="$GITHUB_RUN_ID" -f attempt="$GITHUB_RUN_ATTEMPT"
