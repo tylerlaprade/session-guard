@@ -437,8 +437,25 @@ fn fake_rex(bin: &std::path::Path, parked: &std::path::Path, blocks: &[&str]) {
     let rex = bin.join("rex");
     fs::write(
         &rex,
-        r#"#!/usr/bin/env python3
-import json, os, pathlib, subprocess, sys
+        r#"#!/bin/sh
+for last; do :; done
+if [ "$last" != program_status ]; then
+    exec python3 "$0.py" "$@"
+fi
+while [ "$1" != -b ]; do shift; done
+if [ -e "$HOME/reported/$2" ]; then
+    echo "reported $2" >>"$HOME/told"
+    echo '{"records": [{"state": "idle", "app": "claude-code", "updated_at": "2026-12-21T16:00:00-05:00", "owner": {"pid": '"$(cat "$HOME/reported/$2")"', "name": "claude"}}]}'
+else
+    echo "silent $2" >>"$HOME/told"
+    echo '{"records": []}'
+fi
+"#,
+    )
+    .unwrap();
+    fs::write(
+        bin.join("rex.py"),
+        r#"import json, os, pathlib, subprocess, sys
 args = [arg for arg in sys.argv[1:] if arg != "--autostart=false"]
 fake = json.loads(pathlib.Path(__file__).with_name("fake-rex.json").read_text())
 blocks = [block for block in fake["blocks"] if not pathlib.Path(os.environ["HOME"], block).exists()]
@@ -460,14 +477,10 @@ elif args[:2] == ["block", "call"] and args[-1] == "program_resume_records":
     print(json.dumps({"records": []}))
 elif args[:2] == ["block", "call"] and args[-1] == "process":
     print(json.dumps({"foreground": {"argv0": "-zsh"}}))
-elif args[:3] == ["block", "call", "-b"] and args[-1] == "program_status":
-    owner = home / "reported" / args[3]
-    print(json.dumps({"records": [
-        {"state": "idle", "app": "claude-code", "updated_at": "2026-12-21T16:00:00-05:00",
-         "owner": {"pid": int(owner.read_text()), "name": "claude"}}
-    ] if owner.exists() else []}))
 elif args[:2] == ["send", "-b"]:
     block, typed = args[2], args[3].lstrip("\x15")
+    with (home / "told").open("a") as told:
+        told.write(f"typed {block}\n")
     with (home / "typed").open("a") as output:
         output.write(typed)
     child = subprocess.Popen(["/bin/sh", "-c", typed], cwd=home,
@@ -646,22 +659,25 @@ fn rex_types_each_claude_once_the_one_before_has_reported_its_status() {
         }
     };
 
-    wait_for("the first Claude to start", &|| owner(reports).is_some());
-    thread::sleep(Duration::from_millis(500));
-    assert!(!typed().contains(silent), "{}", typed());
-    let reported_at = Instant::now();
-    fs::write(
-        reported.join(blocks[0]),
-        owner(reports).unwrap().to_string(),
-    )
-    .unwrap();
+    let told = || fs::read_to_string(home.join("told")).unwrap_or_default();
+    let first = |what: &str, block: &str| {
+        told()
+            .lines()
+            .position(|line| line == format!("{what} {block}"))
+    };
+    wait_for("the daemon to ask for the first Claude's status", &|| {
+        owner(reports).is_some() && first("silent", blocks[0]).is_some()
+    });
+    fs::write(home.join("report"), owner(reports).unwrap().to_string()).unwrap();
+    fs::rename(home.join("report"), reported.join(blocks[0])).unwrap();
     wait_for("the second Claude to be typed", &|| {
         typed().contains(silent)
     });
     assert!(
-        reported_at.elapsed() < Duration::from_millis(1500),
-        "{:?}",
-        reported_at.elapsed()
+        first("reported", blocks[0]).is_some_and(|at| Some(at) < first("typed", blocks[1])),
+        "{}\n{}",
+        told(),
+        daemon_log()
     );
     wait_for("the restore to finish", &|| {
         daemon_log().contains("Restored ")
