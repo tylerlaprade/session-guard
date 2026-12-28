@@ -1,4 +1,6 @@
-use super::{NamedTab, Selection, TabsOnScreen, TerminalAdapter, TerminalTab, run_capture_timeout};
+use super::{
+    NamedTab, OpenedTab, Selection, TabsOnScreen, TerminalAdapter, TerminalTab, run_capture_timeout,
+};
 use crate::{TerminalKind, process};
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -256,12 +258,18 @@ fn foreground_matches(reply: &str, pid: i32) -> Result<bool> {
 /// shell with a leading dash, so only that shell itself has one: anything run
 /// from its prompt, a nested shell included, does not.
 fn at_prompt(reply: &str) -> Result<bool> {
+    Ok(login_shell_in_front(reply)?.is_some())
+}
+
+fn login_shell_in_front(reply: &str) -> Result<Option<ForegroundProcess>> {
     let processes: BlockProcesses =
         serde_json::from_str(reply).context("Rex's process reply is not readable")?;
-    Ok(processes
-        .foreground
-        .and_then(|foreground| foreground.argv0)
-        .is_some_and(|argv0| argv0.starts_with('-')))
+    Ok(processes.foreground.filter(|foreground| {
+        foreground
+            .argv0
+            .as_ref()
+            .is_some_and(|argv0| argv0.starts_with('-'))
+    }))
 }
 
 #[derive(Deserialize)]
@@ -507,12 +515,16 @@ fn wait_for_prompt(rex: &Path, block: &str) -> Result<bool> {
 }
 
 fn block_at_prompt(rex: &Path, block: &str) -> Option<Result<bool>> {
+    block_processes(rex, block)
+        .ok()
+        .map(|reply| at_prompt(&reply))
+}
+
+fn block_processes(rex: &Path, block: &str) -> Result<String> {
     let mut call = rex_command(rex);
     call.args(["block", "call", "-b", block, "process"]);
     call.stderr(Stdio::null());
     run_capture_timeout(&mut call, "asking Rex about a terminal", COMMAND_TIMEOUT)
-        .ok()
-        .map(|reply| at_prompt(&reply))
 }
 
 impl TerminalAdapter for Rex {
@@ -609,6 +621,17 @@ impl TerminalAdapter for Rex {
         }
         send(&rex, tab, &format!("{ERASE_LINE}{command}\n"))?;
         Ok(NamedTab::Ran)
+    }
+
+    fn waiting_shell(&self, tab: &OpenedTab) -> Result<Option<i32>> {
+        match tab {
+            OpenedTab::Named(block) => Ok(login_shell_in_front(&block_processes(
+                &executable()?,
+                block,
+            )?)?
+            .and_then(|shell| shell.pid)),
+            OpenedTab::Scripted(_) | OpenedTab::OnTty(_) => Ok(None),
+        }
     }
 
     fn awaits_status_from(&self, tab: &str, program: i32, app: &str) -> Result<bool> {
@@ -1019,6 +1042,19 @@ esac
         assert!(!at_prompt(&foreground(r#"{"pid":1}"#)).unwrap());
         assert!(!at_prompt(&foreground("null")).unwrap());
         assert!(at_prompt("not json").is_err());
+    }
+
+    #[test]
+    fn the_shell_at_its_prompt_is_named_and_a_running_program_is_not() {
+        let shell = |argv0: &str| {
+            login_shell_in_front(&format!(
+                r#"{{"foreground":{{"pid":7,"argv0":"{argv0}"}}}}"#
+            ))
+            .unwrap()
+            .and_then(|shell| shell.pid)
+        };
+        assert_eq!(shell("-zsh"), Some(7));
+        assert_eq!(shell("claude"), None);
     }
 
     #[test]

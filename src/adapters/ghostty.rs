@@ -1,4 +1,4 @@
-use super::{Focus, Selection, TabPlace, TerminalAdapter, run_checked};
+use super::{Focus, OpenedTab, Selection, TabPlace, TerminalAdapter, run_checked};
 use crate::{TerminalKind, process};
 use anyhow::{Context, Result};
 use std::cell::RefCell;
@@ -18,16 +18,18 @@ const FOCUS_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Default)]
 pub struct Ghostty {
     restore_window: RefCell<Option<String>>,
+    opened_tab: RefCell<Option<OpenedTab>>,
 }
 
 impl Ghostty {
     /// Keep the window a restore script reported for the pass's next tab.
-    fn remember_window(&self, reply: &str) -> Result<()> {
-        let (window_id, _) = reply
+    fn remember_opened(&self, reply: &str) -> Result<()> {
+        let (window_id, tab_id) = reply
             .split_once('\t')
             .filter(|(window_id, tab_id)| !window_id.is_empty() && !tab_id.is_empty())
             .context("Ghostty returned no window and tab id")?;
         *self.restore_window.borrow_mut() = Some(window_id.to_string());
+        *self.opened_tab.borrow_mut() = Some(OpenedTab::Scripted(tab_id.to_string()));
         Ok(())
     }
 }
@@ -67,7 +69,9 @@ impl TerminalAdapter for Ghostty {
         selection: Selection,
         _beside: Option<&super::TerminalTab>,
     ) -> Result<Option<String>> {
-        if crate::fresh_tab::fill(directory, command)? {
+        if let Some(shell) = crate::fresh_tab::fill(directory, command)? {
+            *self.opened_tab.borrow_mut() =
+                process::controlling_terminal(shell).map(OpenedTab::OnTty);
             return Ok(None);
         }
         if !self.is_running() {
@@ -89,7 +93,7 @@ impl TerminalAdapter for Ghostty {
         // never starts cannot register the restored session's owner, so the
         // restore's owner check fails it and the session stays recoverable.
         let reply = super::run_capture_timeout(&mut osa, "opening Ghostty tab", OPEN_TAB_TIMEOUT)?;
-        self.remember_window(&reply).map(|()| None)
+        self.remember_opened(&reply).map(|()| None)
     }
 
     fn is_running(&self) -> bool {
@@ -169,6 +173,28 @@ impl TerminalAdapter for Ghostty {
         )?;
         anyhow::ensure!(reply == "placed", "no Ghostty tab has {tty}");
         Ok(())
+    }
+
+    fn opened_tab(&self) -> Option<OpenedTab> {
+        self.opened_tab.borrow().clone()
+    }
+
+    fn waiting_shell(&self, tab: &OpenedTab) -> Result<Option<i32>> {
+        let tty = match tab {
+            OpenedTab::Scripted(_) if !self.is_running() => return Ok(None),
+            OpenedTab::Scripted(id) => {
+                let mut osa = Command::new("osascript");
+                osa.args(["-e", include_str!("ghostty_tab_tty.applescript"), id]);
+                super::run_capture_timeout(
+                    &mut osa,
+                    "finding a restored Ghostty tab",
+                    Duration::from_secs(2),
+                )?
+            }
+            OpenedTab::OnTty(tty) => tty.clone(),
+            OpenedTab::Named(_) => return Ok(None),
+        };
+        Ok(process::ProcessSnapshot::capture()?.login_shell_in_front(&tty))
     }
 
     // One `text:` action writes Ctrl-U, the command, and Return to the tab in
@@ -335,12 +361,16 @@ mod tests {
         let window_argument = |command: &Command| command.get_args().nth(4).unwrap().to_owned();
         let first = restore_tab_command("/tmp", "launch\n", "", Selection::Take);
         assert_eq!(window_argument(&first), "");
-        ghostty.remember_window("tab-group-1\ttab-7").unwrap();
+        ghostty.remember_opened("tab-group-1\ttab-7").unwrap();
+        assert_eq!(
+            ghostty.opened_tab(),
+            Some(OpenedTab::Scripted("tab-7".to_string()))
+        );
         let remembered = ghostty.restore_window.borrow().clone().unwrap();
         let second = restore_tab_command("/tmp", "launch\n", &remembered, Selection::Take);
         assert_eq!(window_argument(&second), "tab-group-1");
-        assert!(ghostty.remember_window("tab-7").is_err());
-        assert!(ghostty.remember_window("\ttab-7").is_err());
+        assert!(ghostty.remember_opened("tab-7").is_err());
+        assert!(ghostty.remember_opened("\ttab-7").is_err());
     }
 
     #[test]

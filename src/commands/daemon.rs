@@ -1,5 +1,6 @@
 use crate::adapters::{
-    NamedTab, Selection, TabsOnScreen, TerminalAdapter, adapter_for, shell_quote,
+    NamedTab, OpenedTab, Selection, TabsOnScreen, TerminalAdapter, TerminalTab, adapter_for,
+    shell_quote,
 };
 use crate::cargo_targets;
 use crate::harness::{Discovery, Integration};
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const CARGO_TARGET_CLEANUP_MONITOR_CYCLES: u16 = 60;
 
@@ -48,6 +49,7 @@ pub struct RestoreSummary {
     pub backgrounded: usize,
     /// The terminal's lockout state when the pass held its sessions.
     pub held_lockout: Option<Lockout>,
+    to_type_again: Vec<FailedRestore>,
 }
 
 impl RestoreSummary {
@@ -639,6 +641,7 @@ fn can_adopt_scanned(
 const RESTORE_RECEIPT_TIMEOUT: Duration = Duration::from_secs(15);
 const STATUS_REPORT_WAIT: Duration = Duration::from_secs(3);
 const STATUS_POLL: Duration = Duration::from_millis(100);
+const TYPED_LINE_WAIT: Duration = Duration::from_secs(5);
 const SHELL_PROMPT_WAIT: Duration = Duration::from_secs(2);
 // `claude --bg` starts its background service on first use.
 const BACKGROUND_START_TIMEOUT: Duration = Duration::from_secs(60);
@@ -842,6 +845,7 @@ fn open_restores(to_open: Vec<SessionRecord>, summary: &mut RestoreSummary) -> R
     for (kind, sessions) in by_terminal(to_open, session_terminal)? {
         open_restores_in(kind, sessions, summary, &mut attempted, &path)?;
     }
+    type_failed_restores_again(&path, summary)?;
     record_holds(&path, &attempted, &summary.held)
 }
 
@@ -948,9 +952,16 @@ fn open_restores_in(
         attempted.push(session.session_id.clone());
 
         focus.note(adapter.as_ref());
-        let reopened = restore_line(path, &session.session_id)
-            .and_then(|command| open_restored_tab(adapter.as_ref(), &session, &command, &|| ()));
-        if matches!(reopened, Ok(Reopened::TabClosed)) {
+        let typed = restore_line(path, &session.session_id)
+            .and_then(|line| type_restore(adapter.as_ref(), &session, line, &|| ()));
+        let (reopened, typed) = match typed {
+            Ok(typed) => typed,
+            Err(error) => {
+                record_owner(summary, &session, Err(error))?;
+                continue;
+            }
+        };
+        if reopened == Reopened::TabClosed {
             retire_closed_tab(path, &session)?;
             log_line(&format!(
                 "retired a session whose tab was closed in {kind}: {} {}",
@@ -959,13 +970,9 @@ fn open_restores_in(
             summary.retired += 1;
             continue;
         }
-        if reopened.is_ok() {
-            in_view.opened(&session);
-        }
-        let owned = reopened.and_then(|reopened| {
-            wait_for_restore_owner(path, &session.session_id, reopened.tab(&session))
-        });
-        record_owner(summary, &session, owned.map(drop))?;
+        in_view.opened(&session);
+        let owned = wait_for_restore_owner(path, &session.session_id, reopened.tab(&session));
+        record_first_try(summary, kind, session, Some(typed), owned.map(drop))?;
     }
     if let Err(error) = in_view.give_back(adapter.as_ref(), path) {
         log_line(&format!(
@@ -1023,33 +1030,23 @@ fn reopen_together(
     let reopened = reopen_in_turn(
         to_open,
         |session, ready| reopen_named(adapter_for(kind).as_ref(), on_screen, session, ready),
-        |session, reopened| {
-            let owner = |tab: &str| wait_for_restore_owner(path, &session.session_id, Some(tab));
-            let adapter = adapter_for(kind);
-            let reported = await_start(
-                adapter.as_ref(),
-                session,
-                reopened,
-                owner,
-                STATUS_REPORT_WAIT,
-            )?;
-            if matches!(reported, Ok(false)) {
-                let _ = log_line(&format!(
-                    "went on without a status report from {} {}",
-                    session.tool, session.session_id
-                ));
-            }
-            Some(reported.map(drop))
-        },
+        |session, (reopened, _)| confirm_start(adapter_for(kind).as_ref(), path, session, reopened),
     );
     let mut awaiting = Vec::new();
     for (session, reopened, started) in reopened {
+        let (reopened, typed) = match reopened {
+            Ok(reopened) => reopened,
+            Err(error) => {
+                record_owner(summary, &session, Err(error))?;
+                continue;
+            }
+        };
         if let Some(owned) = started {
-            record_owner(summary, &session, owned)?;
+            record_first_try(summary, kind, session, typed, owned)?;
             continue;
         }
         match reopened {
-            Ok(Reopened::TabClosed) => {
+            Reopened::TabClosed => {
                 retire_closed_tab(path, &session)?;
                 log_line(&format!(
                     "retired a session whose tab was closed in {kind}: {} {}",
@@ -1057,31 +1054,225 @@ fn reopen_together(
                 ))?;
                 summary.retired += 1;
             }
-            Ok(Reopened::ByTerminal) => {
+            Reopened::ByTerminal => {
                 log_line(&format!(
                     "{kind} resumes it in its tab itself: {} {}",
                     session.tool, session.session_id
                 ))?;
-                awaiting.push((session, Reopened::ByTerminal));
+                awaiting.push((session, reopened, None));
             }
-            Ok(reopened @ Reopened::InATab(_)) => awaiting.push((session, reopened)),
-            Err(error) => record_owner(summary, &session, Err(error))?,
+            Reopened::InATab(_) => awaiting.push((session, reopened, typed)),
         }
     }
-    for (session, reopened) in awaiting {
+    for (session, reopened, typed) in awaiting {
         let owned = wait_for_restore_owner(path, &session.session_id, reopened.tab(&session));
-        record_owner(summary, &session, owned.map(drop))?;
+        record_first_try(summary, kind, session, typed, owned.map(drop))?;
     }
     Ok(())
 }
 
-type Reopening = (SessionRecord, Result<Reopened>, Option<Result<()>>);
+fn confirm_start(
+    adapter: &dyn TerminalAdapter,
+    path: &std::path::Path,
+    session: &SessionRecord,
+    reopened: &Reopened,
+) -> Option<Result<()>> {
+    let owner = |tab: &str| wait_for_restore_owner(path, &session.session_id, Some(tab));
+    let reported = await_start(adapter, session, reopened, owner, STATUS_REPORT_WAIT)?;
+    if matches!(reported, Ok(false)) {
+        let _ = log_line(&format!(
+            "went on without a status report from {} {}",
+            session.tool, session.session_id
+        ));
+    }
+    Some(reported.map(drop))
+}
 
-fn reopen_in_turn(
+#[derive(Debug)]
+struct TypedLine {
+    line: String,
+    tab: Option<OpenedTab>,
+    began: SystemTime,
+    ended: SystemTime,
+}
+
+impl TypedLine {
+    fn is_the_last_input(&self, read_at: SystemTime) -> bool {
+        read_at >= self.began && read_at <= self.ended + TYPED_LINE_WAIT
+    }
+}
+
+#[derive(Debug)]
+struct FailedRestore {
+    terminal: TerminalKind,
+    session: SessionRecord,
+    typed: TypedLine,
+    error: anyhow::Error,
+}
+
+fn type_restore(
+    adapter: &dyn TerminalAdapter,
+    session: &SessionRecord,
+    line: String,
+    ready: &dyn Fn(),
+) -> Result<(Reopened, TypedLine)> {
+    let began = std::cell::Cell::new(SystemTime::now());
+    let reopened = open_restored_tab(adapter, session, &line, &|| {
+        ready();
+        began.set(SystemTime::now());
+    })?;
+    let tab = match &reopened {
+        Reopened::InATab(Some(tab)) => Some(OpenedTab::Named(tab.clone())),
+        Reopened::InATab(None) => adapter.opened_tab(),
+        Reopened::ByTerminal | Reopened::TabClosed => None,
+    };
+    let typed = TypedLine {
+        line,
+        tab,
+        began: began.get(),
+        ended: SystemTime::now(),
+    };
+    Ok((reopened, typed))
+}
+
+fn record_first_try(
+    summary: &mut RestoreSummary,
+    terminal: TerminalKind,
+    session: SessionRecord,
+    typed: Option<TypedLine>,
+    owned: Result<()>,
+) -> Result<()> {
+    match (owned, typed) {
+        (Err(error), Some(typed)) => {
+            log_failed_try(&session, &error)?;
+            summary.to_type_again.push(FailedRestore {
+                terminal,
+                session,
+                typed,
+                error,
+            });
+            Ok(())
+        }
+        (owned @ Err(_), None) | (owned @ Ok(()), _) => record_owner(summary, &session, owned),
+    }
+}
+
+fn log_failed_try(session: &SessionRecord, error: &anyhow::Error) -> Result<()> {
+    log_line(&format!(
+        "the restore typed for {} {} did not come up: {error:#}",
+        session.tool, session.session_id
+    ))
+}
+
+fn type_failed_restores_again(path: &std::path::Path, summary: &mut RestoreSummary) -> Result<()> {
+    for failed in std::mem::take(&mut summary.to_type_again) {
+        let adapter = adapter_for(failed.terminal);
+        let tab = failed.typed.tab.as_ref();
+        let shell = tab.map_or(Ok(None), |tab| adapter.waiting_shell(tab));
+        let named = match tab {
+            Some(OpenedTab::Named(id)) => Some(id.clone()),
+            Some(OpenedTab::Scripted(_) | OpenedTab::OnTty(_)) | None => None,
+        };
+        let session = SessionRecord {
+            terminal_tab: named.clone().map(|id| TerminalTab {
+                terminal: failed.terminal,
+                id,
+                holder: None,
+            }),
+            ..failed.session.clone()
+        };
+        let reopened = Reopened::InATab(named);
+        let came_up = type_again(
+            path,
+            adapter.as_ref(),
+            &session,
+            shell,
+            &failed.typed,
+            || {
+                confirm_start(adapter.as_ref(), path, &session, &reopened).unwrap_or_else(|| {
+                    wait_for_restore_owner(path, &session.session_id, named_tab(&session)).map(drop)
+                })
+            },
+        )?;
+        let owned = if came_up { Ok(()) } else { Err(failed.error) };
+        record_owner(summary, &failed.session, owned)?;
+    }
+    Ok(())
+}
+
+fn type_again(
+    path: &std::path::Path,
+    adapter: &dyn TerminalAdapter,
+    session: &SessionRecord,
+    shell: Result<Option<i32>>,
+    typed: &TypedLine,
+    came_up: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    let named = format!("{} {}", session.tool, session.session_id);
+    let tty = match shell.and_then(|shell| untouched_tab(path, session, shell, typed)) {
+        Ok(tty) => tty,
+        Err(reason) => {
+            log_line(&format!(
+                "did not type the restore for {named} again: {reason:#}"
+            ))?;
+            return Ok(false);
+        }
+    };
+    log_line(&format!("typing the restore for {named} again"))?;
+    let retyped = retype_in_tab(adapter, session, &tty, &typed.line, || came_up().is_ok());
+    let failure = match retyped {
+        Retype::Reopened => {
+            log_line(&format!("the second restore typed for {named} came up"))?;
+            return Ok(true);
+        }
+        Retype::OwnerPending => "did not come up either".to_string(),
+        Retype::Unavailable | Retype::TabClosed => {
+            "was not typed: its tab was busy or gone by then".to_string()
+        }
+        Retype::Retry(error) => format!("could not be typed: {error}"),
+    };
+    log_line(&format!("the second restore for {named} {failure}"))?;
+    Ok(false)
+}
+
+fn untouched_tab(
+    path: &std::path::Path,
+    session: &SessionRecord,
+    shell: Option<i32>,
+    typed: &TypedLine,
+) -> Result<String> {
+    let shell = shell.context("its tab is closed, busy or cannot be found")?;
+    let record = sessions::read_sessions(path)?
+        .into_iter()
+        .find(|record| record.session_id == session.session_id)
+        .context("its record is gone")?;
+    anyhow::ensure!(
+        record.pid == session.pid
+            && record.pid_started_at == session.pid_started_at
+            && (record.state == SessionState::Recoverable || record.crashed_by.is_some()),
+        "it has started or ended since"
+    );
+    anyhow::ensure!(
+        running(&record, Found::Anywhere, &process::list_processes()?).is_none(),
+        "a process already runs it"
+    );
+    let processes = ProcessSnapshot::capture()?;
+    anyhow::ensure!(processes.waits_at_prompt(shell), "its tab is busy");
+    let tty = processes.tty(shell).context("its tab has no terminal")?;
+    anyhow::ensure!(
+        typed.is_the_last_input(process::last_read(tty)?),
+        "its shell has not read the line, or has read something typed after it"
+    );
+    Ok(tty.to_string())
+}
+
+type Reopening<R> = (SessionRecord, Result<R>, Option<Result<()>>);
+
+fn reopen_in_turn<R: Send>(
     to_open: Vec<SessionRecord>,
-    reopen: impl Fn(&SessionRecord, &dyn Fn()) -> Result<Reopened> + Sync,
-    await_start: impl Fn(&SessionRecord, &Reopened) -> Option<Result<()>> + Sync,
-) -> Vec<Reopening> {
+    reopen: impl Fn(&SessionRecord, &dyn Fn()) -> Result<R> + Sync,
+    await_start: impl Fn(&SessionRecord, &R) -> Option<Result<()>> + Sync,
+) -> Vec<Reopening<R>> {
     let mut previous = None;
     thread::scope(|scope| {
         let typing: Vec<_> = to_open
@@ -1149,19 +1340,15 @@ fn reopen_named(
     on_screen: &TabsOnScreen,
     session: &SessionRecord,
     ready: &dyn Fn(),
-) -> Result<Reopened> {
+) -> Result<(Reopened, Option<TypedLine>)> {
     if let Some(tab) = named_tab(session)
         && on_screen.shows(tab)
         && adapter.resumes_itself(tab, &session.session_id)?
     {
-        return Ok(Reopened::ByTerminal);
+        return Ok((Reopened::ByTerminal, None));
     }
-    open_restored_tab(
-        adapter,
-        session,
-        &restore_line(&paths::sessions_file()?, &session.session_id)?,
-        ready,
-    )
+    let line = restore_line(&paths::sessions_file()?, &session.session_id)?;
+    type_restore(adapter, session, line, ready).map(|(reopened, typed)| (reopened, Some(typed)))
 }
 
 fn display_name(session: &SessionRecord) -> String {
@@ -2001,10 +2188,21 @@ fn reopen_killed_tool(pid: i32, started: Option<&str>, exit: process::ProcessExi
         }
         thread::sleep(Duration::from_millis(100));
     };
-    let command = restore_line(&path, &session.session_id)?;
-    let retyped = retype_in_tab(adapter_for(kind).as_ref(), &session, &tty, &command, || {
-        wait_for_restore_owner(&path, &session.session_id, named_tab(&session)).is_ok()
-    });
+    let line = restore_line(&path, &session.session_id)?;
+    let adapter = adapter_for(kind);
+    let (retyped, typed) = retype_crashed(&path, adapter.as_ref(), &session, &tty, line);
+    let retyped = match retyped {
+        Retype::OwnerPending
+            if retype_crashed_again(&path, adapter.as_ref(), &session, &typed)? =>
+        {
+            Retype::Reopened
+        }
+        Retype::Reopened
+        | Retype::OwnerPending
+        | Retype::Unavailable
+        | Retype::TabClosed
+        | Retype::Retry(_) => retyped,
+    };
     if matches!(
         &retyped,
         Retype::Unavailable | Retype::OwnerPending | Retype::TabClosed
@@ -2546,6 +2744,7 @@ fn reopen_in_living_tabs(processes: &ProcessSnapshot) -> Result<Vec<SessionRecor
     let mut takes_tabs: HashMap<TerminalKind, bool> = HashMap::new();
     let mut reopened = Vec::new();
     let mut released = Vec::new();
+    let mut did_not_come_up = Vec::new();
     for session in crashed {
         let Some(kind) = terminal_of(&session, configured) else {
             continue;
@@ -2571,8 +2770,8 @@ fn reopen_in_living_tabs(processes: &ProcessSnapshot) -> Result<Vec<SessionRecor
             }
             continue;
         };
-        let command = match restore_line(&path, &session.session_id) {
-            Ok(command) => command,
+        let line = match restore_line(&path, &session.session_id) {
+            Ok(line) => line,
             Err(error) => {
                 log_line(&format!(
                     "could not build the restore for the tab it crashed in: {} {}: {error:#}",
@@ -2581,17 +2780,22 @@ fn reopen_in_living_tabs(processes: &ProcessSnapshot) -> Result<Vec<SessionRecor
                 continue;
             }
         };
-        match retype_in_tab(adapter.as_ref(), &session, tty, &command, || {
-            wait_for_restore_owner(&path, &session.session_id, named_tab(&session)).is_ok()
-        }) {
+        let (retyped, typed) = retype_crashed(&path, adapter.as_ref(), &session, tty, line);
+        match retyped {
             Retype::Reopened => reopened.push(session),
-            Retype::Unavailable | Retype::OwnerPending | Retype::TabClosed => {
-                released.push(session);
-            }
+            Retype::OwnerPending => did_not_come_up.push((kind, session, typed)),
+            Retype::Unavailable | Retype::TabClosed => released.push(session),
             Retype::Retry(error) => log_line(&format!(
                 "could not type the restore into the tab it crashed in, trying again: {} {}: {error}",
                 session.tool, session.session_id
             ))?,
+        }
+    }
+    for (kind, session, typed) in did_not_come_up {
+        if retype_crashed_again(&path, adapter_for(kind).as_ref(), &session, &typed)? {
+            reopened.push(session);
+        } else {
+            released.push(session);
         }
     }
     if !released.is_empty() {
@@ -2680,6 +2884,43 @@ fn retype_in_tab(
         Ok(NamedTab::Unavailable) => Retype::Unavailable,
         Err(error) => Retype::Retry(format!("{error:#}")),
     }
+}
+
+fn retype_crashed(
+    path: &std::path::Path,
+    adapter: &dyn TerminalAdapter,
+    session: &SessionRecord,
+    tty: &str,
+    line: String,
+) -> (Retype, TypedLine) {
+    let began = SystemTime::now();
+    let ended = std::cell::Cell::new(began);
+    let retyped = retype_in_tab(adapter, session, tty, &line, || {
+        ended.set(SystemTime::now());
+        wait_for_restore_owner(path, &session.session_id, named_tab(session))
+            .inspect_err(|error| {
+                let _ = log_failed_try(session, error);
+            })
+            .is_ok()
+    });
+    let typed = TypedLine {
+        line,
+        tab: None,
+        began,
+        ended: ended.get(),
+    };
+    (retyped, typed)
+}
+
+fn retype_crashed_again(
+    path: &std::path::Path,
+    adapter: &dyn TerminalAdapter,
+    session: &SessionRecord,
+    typed: &TypedLine,
+) -> Result<bool> {
+    type_again(path, adapter, session, Ok(session.shell_pid), typed, || {
+        wait_for_restore_owner(path, &session.session_id, named_tab(session)).map(drop)
+    })
 }
 
 fn crashed_in_living_tab(
@@ -4109,6 +4350,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_a_shell_that_read_the_restore_and_nothing_later_is_typed_into_again() {
+        let began = SystemTime::now();
+        let ended = began + std::time::Duration::from_secs(1);
+        let typed = TypedLine {
+            line: "resume".to_string(),
+            tab: None,
+            began,
+            ended,
+        };
+        for (read_at, untouched) in [
+            (
+                began
+                    .checked_sub(std::time::Duration::from_millis(1))
+                    .unwrap(),
+                false,
+            ),
+            (began, true),
+            (ended + TYPED_LINE_WAIT, true),
+            (
+                ended + TYPED_LINE_WAIT + std::time::Duration::from_millis(1),
+                false,
+            ),
+        ] {
+            assert_eq!(typed.is_the_last_input(read_at), untouched);
+        }
+    }
+
     struct UnansweringTerminal;
 
     impl TerminalAdapter for UnansweringTerminal {
@@ -5341,6 +5610,7 @@ mod tests {
             held_reason: None,
             backgrounded: 0,
             held_lockout: None,
+            to_type_again: vec![],
         };
         let message = summary.message();
         assert!(message.contains("Restored 5 sessions"));

@@ -77,6 +77,12 @@ pub trait TerminalAdapter {
     fn run_in_named_tab(&self, _tab: &str, _command: &str, _ready: &dyn Fn()) -> Result<NamedTab> {
         Ok(NamedTab::Unavailable)
     }
+    fn opened_tab(&self) -> Option<OpenedTab> {
+        None
+    }
+    fn waiting_shell(&self, _tab: &OpenedTab) -> Result<Option<i32>> {
+        Ok(None)
+    }
     fn awaits_status_from(&self, _tab: &str, _program: i32, _app: &str) -> Result<bool> {
         Ok(false)
     }
@@ -89,6 +95,13 @@ pub trait TerminalAdapter {
     fn return_focus(&self, _focus: &Focus) -> Result<()> {
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenedTab {
+    Named(String),
+    Scripted(String),
+    OnTty(String),
 }
 
 /// A terminal's tty with its (window, tab) position, and whether its tab is

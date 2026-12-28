@@ -302,6 +302,21 @@ naming the session and records it as the owner instead of opening another tab.
 An editor counts only in its own named tab, since its command line can name
 another editor's file.
 
+When a restored tool has not come up after fifteen seconds, the daemon types
+the same line into the same tab once more, after every other restore in the pass
+has finished. That covers any cause that passes on its own, such as a command
+that is missing for a moment while it updates. The daemon types the line again
+only when no process runs the session, the session's record has not changed, the
+tab's shell is alone at its prompt, and that shell has read the first line and
+nothing after it. The time the tab's terminal device was last read shows that
+last part: it must fall between the typing and five seconds after it. A slow
+start, a tool that ran for longer than that before it failed, and a tab someone
+has closed or typed in are therefore left alone. So is a tab the daemon cannot
+find again, which is every tab in the terminals other than Rex and Ghostty. A
+tool typed back into the tab it crashed in gets the same second try. The daemon
+log records the first failure, then the second try and its result, or why there
+was none.
+
 Registry updates replace complete, synced snapshots under a stable lock.
 Pending records remain on disk throughout a restore. A failed restore retains
 its recovery record and reports the failure.

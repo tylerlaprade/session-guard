@@ -51,6 +51,26 @@ elif "is running" in script:
     print("true")
 elif "working directory of focused terminal" in script:
     print("/tmp")
+elif "targetTab" in script:
+    tty = pathlib.Path(os.environ["HOME"], "test-tab.tty")
+    if sys.argv[-1] == "test-tab" and tty.exists():
+        print(tty.read_text())
+elif "targetTty" in script:
+    tty, typed = sys.argv[-2:]
+    home = pathlib.Path(os.environ["HOME"])
+    if tty == (home / "test-tab.tty").read_text():
+        with (home / "typed").open("a") as kept:
+            kept.write(typed + "\n")
+        with (home / "test-tab.in").open("w") as tab:
+            tab.write("\x15" + typed + "\n")
+        print("ran")
+elif "initialInput" in script and pathlib.Path(os.environ["HOME"], "test-tab.in").exists():
+    typed = sys.argv[sys.argv.index("-e") + 3]
+    with pathlib.Path(os.environ["HOME"], "typed").open("a") as kept:
+        kept.write(typed)
+    with pathlib.Path(os.environ["HOME"], "test-tab.in").open("w") as tab:
+        tab.write(typed)
+    print("test-window\ttest-tab")
 elif "initialInput" in script:
     directory, typed = sys.argv[sys.argv.index("-e") + 2:][:2]
     with pathlib.Path(os.environ["HOME"], "typed").open("a") as kept:
@@ -475,6 +495,14 @@ elif args[:3] == ["block", "ls", "-s"]:
     print(json.dumps({"blocks": [{"block_id": block} for block in blocks]}))
 elif args[:2] == ["block", "call"] and args[-1] == "program_resume_records":
     print(json.dumps({"records": []}))
+elif args[:2] == ["block", "call"] and args[-1] == "process" and (home / f"{args[3]}.tty").exists():
+    if args[3] not in blocks:
+        sys.exit(1)
+    tty = (home / f"{args[3]}.tty").read_text().removeprefix("/dev/")
+    listed = subprocess.run(["ps", "-t", tty, "-o", "pid=,stat=,comm="], capture_output=True, text=True).stdout
+    front = [line.split(None, 2) for line in listed.splitlines() if "+" in line.split()[1]]
+    front.sort(key=lambda process: process[2].startswith("-"))
+    print(json.dumps({"foreground": {"pid": int(front[0][0]), "argv0": front[0][2]} if front else None}))
 elif args[:2] == ["block", "call"] and args[-1] == "process":
     print(json.dumps({"foreground": {"argv0": "-zsh"}}))
 elif args[:2] == ["send", "-b"]:
@@ -483,6 +511,10 @@ elif args[:2] == ["send", "-b"]:
         told.write(f"typed {block}\n")
     with (home / "typed").open("a") as output:
         output.write(typed)
+    if (home / f"{block}.in").exists():
+        with (home / f"{block}.in").open("w") as tab:
+            tab.write(args[3])
+        sys.exit()
     child = subprocess.Popen(["/bin/sh", "-c", typed], cwd=home,
                              env={**os.environ, "REX_BLOCK": block, "PATH": fake["parked"] + ":/usr/bin:/bin"},
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -746,12 +778,16 @@ impl Drop for Tab {
 }
 
 fn register_in_tab(root: &std::path::Path, session: &str, tab: &Tab) {
+    register_tool_in_shell(root, session, tab.tool, tab.shell.id());
+}
+
+fn register_tool_in_shell(root: &std::path::Path, session: &str, tool: i32, shell: u32) {
     let registered = Command::new(env!("CARGO_BIN_EXE_session-guard"))
         .args(["register", "--tool", "claude", "--session-id", session])
         .arg("--pid")
-        .arg(tab.tool.to_string())
+        .arg(tool.to_string())
         .arg("--shell-pid")
-        .arg(tab.shell.id().to_string())
+        .arg(shell.to_string())
         .arg("--directory")
         .arg(root)
         .env("HOME", root)
@@ -859,4 +895,570 @@ fn a_crash_whose_tab_then_closes_reopens_in_a_new_tab_while_a_closed_tab_stays_c
     let typed = fs::read_to_string(root.join("typed")).unwrap();
     assert_eq!(typed.matches(closed_session).count(), 1, "{typed}");
     assert_eq!(typed.matches(crashed_session).count(), 1, "{typed}");
+}
+
+struct ShellTab {
+    shell: Child,
+    keyboard: fs::File,
+}
+
+impl ShellTab {
+    fn open(home: &std::path::Path, name: &str) -> Self {
+        use std::ffi::CString;
+        use std::io::{Read, Write};
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::process::CommandExt;
+
+        fs::write(
+            home.join(".profile"),
+            "PATH=\"$HOME/bin:/usr/bin:/bin\"\nPS1='at prompt> '\n",
+        )
+        .unwrap();
+        let (mut master, mut slave) = (-1, -1);
+        let mut device = [0_u8; 128];
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &raw mut master,
+                    &raw mut slave,
+                    device.as_mut_ptr().cast(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        for descriptor in [master, slave] {
+            assert_eq!(
+                unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) },
+                0
+            );
+        }
+        let keyboard = unsafe { fs::File::from_raw_fd(master) };
+        let screen = unsafe { fs::File::from_raw_fd(slave) };
+        let mut shell = Command::new("/bin/sh");
+        shell
+            .arg0("-sh")
+            .current_dir(home)
+            .env("HOME", home)
+            .env("REX_BLOCK", name)
+            .env("REX_SESSION", "session:1")
+            .env_remove("REX_SERVER")
+            .stdin(screen.try_clone().unwrap())
+            .stdout(screen.try_clone().unwrap())
+            .stderr(screen);
+        unsafe {
+            shell.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::c_ulong::from(libc::TIOCSCTTY), 0) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let shell = shell.spawn().unwrap();
+
+        let mut screen = keyboard.try_clone().unwrap();
+        let shown = home.join(format!("{name}.screen"));
+        let mut kept = fs::File::create(&shown).unwrap();
+        thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            while let Ok(count @ 1..) = screen.read(&mut bytes) {
+                kept.write_all(&bytes[..count]).unwrap();
+            }
+        });
+        let typed = home.join(format!("{name}.in"));
+        let path = CString::new(typed.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let mut typed = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(typed)
+            .unwrap();
+        let mut keys = keyboard.try_clone().unwrap();
+        thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            while let Ok(count @ 1..) = typed.read(&mut bytes) {
+                if keys.write_all(&bytes[..count]).is_err() {
+                    return;
+                }
+            }
+        });
+        let tty = std::ffi::CStr::from_bytes_until_nul(&device).unwrap();
+        fs::write(home.join(format!("{name}.tty")), tty.to_bytes()).unwrap();
+        let tab = Self { shell, keyboard };
+        wait_until("the shell to reach its prompt", &|| read(&shown), &|| {
+            read(&shown).contains("at prompt> ")
+        });
+        tab
+    }
+
+    fn signal_shell(&self, signal: i32) {
+        assert_eq!(
+            unsafe { libc::kill(i32::try_from(self.shell.id()).unwrap(), signal) },
+            0
+        );
+    }
+
+    fn type_keys(&mut self, keys: &str) {
+        std::io::Write::write_all(&mut self.keyboard, keys.as_bytes()).unwrap();
+    }
+
+    fn children(&self) -> Vec<i32> {
+        let listed = Command::new("ps")
+            .args(["-axo", "pid=,ppid="])
+            .output()
+            .unwrap();
+        String::from_utf8(listed.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                let mut ids = line.split_whitespace().map(|id| id.parse::<i32>().unwrap());
+                let (pid, parent) = (ids.next()?, ids.next()?);
+                (u32::try_from(parent) == Ok(self.shell.id())).then_some(pid)
+            })
+            .collect()
+    }
+}
+
+impl Drop for ShellTab {
+    fn drop(&mut self) {
+        for child in self.children() {
+            unsafe {
+                libc::kill(-child, libc::SIGKILL);
+            }
+        }
+        let _ = self.shell.kill();
+        let _ = self.shell.wait();
+    }
+}
+
+fn read(path: &std::path::Path) -> String {
+    String::from_utf8_lossy(&fs::read(path).unwrap_or_default()).into_owned()
+}
+
+fn wait_until(what: &str, diagnostic: &dyn Fn() -> String, done: &dyn Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !done() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}: {}",
+            diagnostic()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+struct Restoring {
+    folder: tempfile::TempDir,
+}
+
+impl Restoring {
+    fn into(terminal: &str, claude: &str) -> Self {
+        let restoring = Self {
+            folder: tempfile::tempdir().unwrap(),
+        };
+        let home = restoring.home();
+        for folder in [
+            ".config/session-guard",
+            "bin",
+            "elsewhere",
+            "running",
+            "tried",
+        ] {
+            fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        fake_mac_tools(&home.join("bin"));
+        fs::write(
+            home.join(".config/session-guard/terminal"),
+            format!("{terminal}\n"),
+        )
+        .unwrap();
+        fs::copy(common::example("alacritty"), home.join("running/claude")).unwrap();
+        fs::copy(common::example("alacritty"), home.join("elsewhere/codex")).unwrap();
+        let script = home.join("bin/claude");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nrun() {{ echo \"$*\" >>\"$HOME/started\"; exec \"$HOME/running/claude\" \"$@\"; }}\n{claude}\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        restoring
+    }
+
+    fn home(&self) -> &std::path::Path {
+        self.folder.path()
+    }
+
+    fn after_a_reboot(&self, sessions: &[(&str, &str, Option<&str>)]) {
+        let idle_since = Timestamp::now() - Age::from_hours(72);
+        let records: Vec<Value> = sessions
+            .iter()
+            .map(|(session, tool, block)| {
+                json!({
+                    "session_id": session, "tool": tool, "pid": 2_147_483_647,
+                    "shell_pid": 2_147_483_646, "directory": self.home(), "session_name": null,
+                    "registered_at": idle_since, "last_seen_at": idle_since,
+                    "state": "recoverable", "dead_at": idle_since, "restore_pending": true,
+                    "terminal_tab": block.map(|block| json!({"terminal": "rex", "id": block}))
+                })
+            })
+            .collect();
+        let config = self.home().join(".config/session-guard");
+        fs::write(
+            config.join("active-sessions.json"),
+            json!(records).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            config.join("daemon-heartbeat"),
+            json!({"timestamp": Timestamp::now(), "boot_id": "previous-boot"}).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn daemon(&self, session: &str, terminal: Option<Child>) -> Daemon {
+        Daemon {
+            child: spawn_daemon(self.home(), &self.home().join("bin"), session),
+            launcher_pid: self.home().join("launcher.pid"),
+            terminal,
+        }
+    }
+
+    fn log(&self) -> String {
+        read(&self.home().join(".config/session-guard/daemon.log"))
+    }
+
+    fn typed(&self) -> Vec<String> {
+        read(&self.home().join("typed"))
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn times_started(&self, session: &str) -> usize {
+        read(&self.home().join("started")).matches(session).count()
+    }
+
+    fn record(&self, session: &str) -> Value {
+        let records: Value = serde_json::from_str(&read(
+            &self
+                .home()
+                .join(".config/session-guard/active-sessions.json"),
+        ))
+        .unwrap();
+        records
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["session_id"] == session)
+            .unwrap()
+            .clone()
+    }
+
+    fn wait_for(&self, line: &str) {
+        let shown = || format!("{}\n{}", self.log(), self.typed().join("\n"));
+        wait_until(line, &shown, &|| self.log().contains(line));
+    }
+
+    fn assert_logged_in_order(&self, lines: &[String]) {
+        let log = self.log();
+        let mut rest = log.as_str();
+        for line in lines {
+            let Some(at) = rest.find(line.as_str()) else {
+                panic!("no {line:?} in its place in:\n{log}");
+            };
+            rest = &rest[at + line.len()..];
+        }
+    }
+}
+
+const FAILS_ONCE: &str = r#"[ -e "$HOME/tried/$2" ] && run "$@"
+: >"$HOME/tried/$2"
+exit 127"#;
+
+#[test]
+fn rex_types_each_failed_restore_once_more_after_all_the_others() {
+    let fails_once = stand_in::session_id();
+    let fails_once = fails_once.as_str();
+    let fails_twice = stand_in::session_id();
+    let fails_twice = fails_twice.as_str();
+    let comes_up = stand_in::session_id();
+    let comes_up = comes_up.as_str();
+    let restoring = Restoring::into(
+        "rex",
+        &format!("[ \"$2\" = {fails_twice} ] && exit 127\n{FAILS_ONCE}"),
+    );
+    let home = restoring.home();
+    let blocks = ["block:fails-once", "block:fails-twice", "block:comes-up"];
+    fake_rex(&home.join("bin"), &home.join("elsewhere"), &blocks);
+    restoring.after_a_reboot(&[
+        (fails_once, "claude", Some(blocks[0])),
+        (fails_twice, "claude", Some(blocks[1])),
+        (comes_up, "codex", Some(blocks[2])),
+    ]);
+    let _tabs = [
+        ShellTab::open(home, blocks[0]),
+        ShellTab::open(home, blocks[1]),
+    ];
+    let _daemon = restoring.daemon(fails_once, None);
+    restoring.wait_for("failed to restore ");
+
+    restoring.assert_logged_in_order(&[
+        format!("the restore typed for claude {fails_once} did not come up: restored tab"),
+        format!("the restore typed for claude {fails_twice} did not come up: restored tab"),
+        format!("confirmed restored owner: codex {comes_up}"),
+        format!("typing the restore for claude {fails_once} again"),
+        format!("the second restore typed for claude {fails_once} came up"),
+        format!("confirmed restored owner: claude {fails_once}"),
+        format!("typing the restore for claude {fails_twice} again"),
+        format!("the second restore for claude {fails_twice} did not come up either"),
+        "Restored 2 sessions (1 Claude Code, 1 Codex".to_string(),
+        format!(
+            "failed to restore {fails_twice} in {}: restored tab",
+            home.display()
+        ),
+    ]);
+    assert!(
+        restoring.log().contains("Failed to restore 1 sessions."),
+        "{}",
+        restoring.log()
+    );
+    let typed = restoring.typed();
+    assert_eq!(typed.len(), 5, "{typed:?}");
+    assert!(typed[3].contains(fails_once), "{typed:?}");
+    assert!(typed[4].contains(fails_twice), "{typed:?}");
+    assert!(typed[..3].contains(&typed[3]) && typed[..3].contains(&typed[4]));
+    assert_eq!(restoring.times_started(fails_once), 1);
+    let restored = restoring.record(fails_once);
+    assert_eq!(restored["state"], "active");
+    assert_eq!(restored["terminal_tab"]["id"], blocks[0]);
+    let failed = restoring.record(fails_twice);
+    assert_eq!(failed["state"], "recoverable");
+    assert_eq!(failed["restore_pending"], true);
+    assert_eq!(failed["pid"], 2_147_483_647);
+}
+
+#[test]
+fn a_tab_opened_one_at_a_time_gets_its_failed_restore_typed_once_more() {
+    let session = stand_in::session_id();
+    let session = session.as_str();
+    let restoring = Restoring::into("ghostty", FAILS_ONCE);
+    let home = restoring.home();
+    restoring.after_a_reboot(&[(session, "claude", None)]);
+    let _tab = ShellTab::open(home, "test-tab");
+    let terminal = stand_in::start(&stand_in::own_terminal(home));
+    let _daemon = restoring.daemon(session, Some(terminal));
+    restoring.wait_for("Restored 1 sessions");
+    restoring.assert_logged_in_order(&[
+        format!("the restore typed for claude {session} did not come up: restored tab"),
+        format!("typing the restore for claude {session} again"),
+        format!("confirmed restored owner: claude {session}"),
+    ]);
+    let typed = restoring.typed();
+    assert_eq!(typed.len(), 2, "{typed:?}");
+    assert_eq!(typed[0], typed[1]);
+    assert_eq!(restoring.times_started(session), 1);
+}
+
+#[test]
+fn a_fresh_tab_that_took_a_restore_gets_it_typed_once_more_when_it_fails() {
+    let session = stand_in::session_id();
+    let session = session.as_str();
+    let restoring = Restoring::into("ghostty", FAILS_ONCE);
+    let home = restoring.home();
+    restoring.after_a_reboot(&[(session, "claude", None)]);
+    let mut tab = ShellTab::open(home, "test-tab");
+    let started = Command::new("ps")
+        .args(["-o", "lstart=", "-p", &tab.shell.id().to_string()])
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .output()
+        .unwrap();
+    let started = String::from_utf8(started.stdout).unwrap();
+    let started = started.split_whitespace().collect::<Vec<_>>().join(" ");
+    let offer = home.join(".config/session-guard/fresh-tab.json");
+    fs::write(
+        &offer,
+        json!({"pid": tab.shell.id(), "started": started, "answer": null}).to_string(),
+    )
+    .unwrap();
+    let terminal = stand_in::start(&stand_in::own_terminal(home));
+    let _daemon = restoring.daemon(session, Some(terminal));
+    let answer = || serde_json::from_str::<Value>(&read(&offer)).unwrap_or_default();
+    wait_until("the offer to be filled", &|| restoring.log(), &|| {
+        answer()["answer"].is_object()
+    });
+    let line = answer()["answer"]["Launch"]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::remove_file(&offer).unwrap();
+    tab.type_keys(&format!("{line}\n"));
+    restoring.wait_for("Restored 1 sessions");
+    restoring.assert_logged_in_order(&[
+        format!("the restore typed for claude {session} did not come up: restored tab"),
+        format!("typing the restore for claude {session} again"),
+        format!("confirmed restored owner: claude {session}"),
+    ]);
+    assert_eq!(restoring.typed(), [line]);
+    assert_eq!(restoring.times_started(session), 1);
+}
+
+fn types_only_once(
+    claude: &str,
+    before: impl FnOnce(&mut ShellTab),
+    meanwhile: impl FnOnce(&Restoring, &mut ShellTab),
+    reason: &str,
+) -> (Restoring, String, ShellTab) {
+    let session = stand_in::session_id();
+    let restoring = Restoring::into("rex", claude);
+    let home = restoring.home();
+    fake_rex(
+        &home.join("bin"),
+        &home.join("elsewhere"),
+        &["block:awaited"],
+    );
+    restoring.after_a_reboot(&[(&session, "claude", Some("block:awaited"))]);
+    let mut tab = ShellTab::open(home, "block:awaited");
+    before(&mut tab);
+    let daemon = restoring.daemon(&session, None);
+    wait_until("the restore to be typed", &|| restoring.log(), &|| {
+        !restoring.typed().is_empty()
+    });
+    meanwhile(&restoring, &mut tab);
+    restoring.wait_for("failed to restore ");
+    restoring.assert_logged_in_order(&[
+        format!("the restore typed for claude {session} did not come up: restored tab"),
+        format!("did not type the restore for claude {session} again: {reason}"),
+        "Failed to restore 1 sessions.".to_string(),
+        format!("failed to restore {session} in "),
+    ]);
+    let typed = restoring.typed();
+    assert_eq!(typed.len(), 1, "{typed:?}");
+    let record = restoring.record(&session);
+    assert_eq!(record["state"], "recoverable");
+    assert_eq!(record["restore_pending"], true);
+    drop(daemon);
+    (restoring, session, tab)
+}
+
+#[test]
+fn a_slow_start_is_not_typed_again() {
+    let (restoring, session, _tab) = types_only_once(
+        "sleep 20\nrun \"$@\"",
+        |_| (),
+        |_, _| (),
+        "its tab is closed, busy or cannot be found",
+    );
+    wait_until("the slow start", &|| restoring.log(), &|| {
+        restoring.times_started(&session) > 0
+    });
+    assert_eq!(restoring.times_started(&session), 1);
+}
+
+#[test]
+fn a_shell_that_has_not_read_the_restore_yet_is_not_typed_into_again() {
+    let (restoring, session, tab) = types_only_once(
+        "run \"$@\"",
+        |tab| tab.signal_shell(libc::SIGSTOP),
+        |_, _| (),
+        "its shell has not read the line",
+    );
+    tab.signal_shell(libc::SIGCONT);
+    wait_until("the shell to read the line", &|| restoring.log(), &|| {
+        restoring.times_started(&session) > 0
+    });
+    assert_eq!(restoring.times_started(&session), 1);
+}
+
+#[test]
+fn a_tab_someone_has_typed_in_since_is_not_typed_into_again() {
+    let (restoring, ..) = types_only_once(
+        "exit 127",
+        |_| (),
+        |_, tab| {
+            thread::sleep(Duration::from_secs(7));
+            tab.type_keys("half a command");
+        },
+        "its shell has not read the line, or has read something typed after it",
+    );
+    assert!(read(&restoring.home().join("block:awaited.screen")).ends_with("half a command"));
+}
+
+#[test]
+fn a_tab_closed_since_is_not_typed_into_again() {
+    types_only_once(
+        "exit 127",
+        |_| (),
+        |restoring, tab| {
+            fs::write(restoring.home().join("block:awaited"), "").unwrap();
+            tab.signal_shell(libc::SIGKILL);
+        },
+        "",
+    );
+}
+
+fn a_crashed_tool_is_typed_back_twice(killed_before_the_daemon_starts: bool, result: &str) {
+    let session = stand_in::session_id();
+    let session = session.as_str();
+    let restoring = Restoring::into("rex", FAILS_ONCE);
+    let home = restoring.home();
+    fake_rex(
+        &home.join("bin"),
+        &home.join("elsewhere"),
+        &["block:crashed"],
+    );
+    fs::write(
+        home.join(".config/session-guard/terminal-process"),
+        format!(
+            "{}/rex server.\n",
+            home.file_name().unwrap().to_string_lossy()
+        ),
+    )
+    .unwrap();
+    fs::copy(common::example("alacritty"), home.join("Rex Server.test")).unwrap();
+    let _terminal = Parked(Command::new(home.join("Rex Server.test")).spawn().unwrap());
+    let mut tab = ShellTab::open(home, "block:crashed");
+    tab.type_keys("running/claude\n");
+    wait_until("the tool to run in its tab", &|| restoring.log(), &|| {
+        !tab.children().is_empty()
+    });
+    let tool = tab.children()[0];
+    register_tool_in_shell(home, session, tool, tab.shell.id());
+    let kill = || assert_eq!(unsafe { libc::kill(tool, libc::SIGKILL) }, 0);
+    if killed_before_the_daemon_starts {
+        kill();
+    }
+    let _daemon = restoring.daemon(session, None);
+    if !killed_before_the_daemon_starts {
+        restoring.wait_for("watching 1 live tools for a kill");
+        kill();
+    }
+    restoring.wait_for(&result.replace("SESSION", session));
+    restoring.assert_logged_in_order(&[
+        format!("the restore typed for claude {session} did not come up: restored tab"),
+        format!("typing the restore for claude {session} again"),
+        format!("the second restore typed for claude {session} came up"),
+    ]);
+    let typed = restoring.typed();
+    assert_eq!(typed.len(), 2, "{typed:?}");
+    assert_eq!(typed[0], typed[1]);
+    assert_eq!(restoring.times_started(session), 1);
+}
+
+#[test]
+fn a_killed_tool_whose_restore_fails_is_typed_back_once_more() {
+    a_crashed_tool_is_typed_back_twice(
+        false,
+        "claude SESSION killed by signal 9: typed back into its tab",
+    );
+}
+
+#[test]
+fn a_crash_found_later_whose_restore_fails_is_typed_back_once_more() {
+    a_crashed_tool_is_typed_back_twice(true, "restored in the tab it crashed in: claude SESSION");
 }

@@ -103,7 +103,7 @@ fn waiting_at(path: &Path) -> Result<bool> {
 }
 
 /// Hands the waiting tab this launch, when one is waiting.
-pub fn fill(directory: &Path, command: &str) -> Result<bool> {
+pub fn fill(directory: &Path, command: &str) -> Result<Option<i32>> {
     answer_at(
         &offer_file()?,
         Answer::Launch {
@@ -114,19 +114,19 @@ pub fn fill(directory: &Path, command: &str) -> Result<bool> {
 }
 
 pub fn decline() -> Result<bool> {
-    answer_at(&offer_file()?, Answer::Decline)
+    answer_at(&offer_file()?, Answer::Decline).map(|answered| answered.is_some())
 }
 
-fn answer_at(path: &Path, answer: Answer) -> Result<bool> {
+fn answer_at(path: &Path, answer: Answer) -> Result<Option<i32>> {
     if !path.exists() {
-        return Ok(false);
+        return Ok(None);
     }
     with_offer(path, |offer| match offer {
         Some(waiting) if waiting.answer.is_none() && offer_is_live(waiting) => {
             waiting.answer = Some(answer);
-            true
+            Some(waiting.pid)
         }
-        _ => false,
+        _ => None,
     })
 }
 
@@ -159,9 +159,9 @@ mod tests {
         let pid = own_offer(&path);
         assert!(waiting_at(&path).unwrap());
         assert_eq!(take_answer_at(&path, pid, false).unwrap(), None);
-        assert!(answer_at(&path, launch()).unwrap());
+        assert_eq!(answer_at(&path, launch()).unwrap(), Some(pid));
         assert!(!waiting_at(&path).unwrap());
-        assert!(!answer_at(&path, Answer::Decline).unwrap());
+        assert_eq!(answer_at(&path, Answer::Decline).unwrap(), None);
         assert_eq!(take_answer_at(&path, pid, false).unwrap(), Some(launch()));
         assert!(!path.exists());
     }
@@ -172,7 +172,7 @@ mod tests {
         let path = dir.path().join("fresh-tab.json");
         let pid = own_offer(&path);
         assert_eq!(take_answer_at(&path, pid, true).unwrap(), None);
-        assert!(!answer_at(&path, launch()).unwrap());
+        assert_eq!(answer_at(&path, launch()).unwrap(), None);
     }
 
     #[test]
@@ -181,6 +181,6 @@ mod tests {
         let path = dir.path().join("fresh-tab.json");
         offer_at(&path, i32::MAX, "Wed Jan 1 00:00:00 2020").unwrap();
         assert!(!waiting_at(&path).unwrap());
-        assert!(!answer_at(&path, launch()).unwrap());
+        assert_eq!(answer_at(&path, launch()).unwrap(), None);
     }
 }

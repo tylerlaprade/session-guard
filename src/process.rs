@@ -611,6 +611,20 @@ impl ProcessSnapshot {
         })
     }
 
+    pub fn waits_at_prompt(&self, shell: i32) -> bool {
+        self.in_foreground(shell) && !self.tty_has_foreground_job(shell)
+    }
+
+    pub fn login_shell_in_front(&self, tty: &str) -> Option<i32> {
+        self.foreground.iter().copied().find(|pid| {
+            self.tty(*pid) == Some(tty)
+                && self
+                    .processes
+                    .get(pid)
+                    .is_some_and(|(_, comm)| comm.starts_with('-'))
+        })
+    }
+
     pub fn tty(&self, pid: i32) -> Option<&str> {
         self.ttys.get(&pid).map(String::as_str)
     }
@@ -671,7 +685,10 @@ impl ProcessSnapshot {
 
 fn terminal_device(device: &str) -> Option<String> {
     let (major, minor) = device.split_once('/')?;
-    let device = libc::makedev(major.parse().ok()?, minor.parse().ok()?);
+    device_path(libc::makedev(major.parse().ok()?, minor.parse().ok()?))
+}
+
+fn device_path(device: libc::dev_t) -> Option<String> {
     let mut name = [0_u8; 64];
     let found = unsafe {
         devname_r(
@@ -775,7 +792,21 @@ pub fn list_processes() -> Result<Vec<ProcInfo>> {
     Ok(processes)
 }
 
+pub fn last_read(tty: &str) -> std::io::Result<std::time::SystemTime> {
+    std::fs::metadata(tty)?.accessed()
+}
+
 pub fn parent_pid(pid: i32) -> Option<i32> {
+    i32::try_from(kernel_info(pid)?.pbi_ppid).ok()
+}
+
+pub fn controlling_terminal(pid: i32) -> Option<String> {
+    device_path(libc::dev_t::from_ne_bytes(
+        kernel_info(pid)?.e_tdev.to_ne_bytes(),
+    ))
+}
+
+fn kernel_info(pid: i32) -> Option<libc::proc_bsdinfo> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
     let size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
     let written = unsafe {
@@ -787,10 +818,7 @@ pub fn parent_pid(pid: i32) -> Option<i32> {
             size,
         )
     };
-    if written != size {
-        return None;
-    }
-    i32::try_from(unsafe { info.assume_init() }.pbi_ppid).ok()
+    (written == size).then(|| unsafe { info.assume_init() })
 }
 
 /// Whether `ancestor` started `pid`, directly or through its descendants.
