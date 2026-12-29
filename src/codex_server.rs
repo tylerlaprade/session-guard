@@ -216,12 +216,24 @@ fn resumed_id(arguments: &[String]) -> Option<&str> {
         return None;
     }
     let mut has_model = false;
+    let mut has_profile = false;
+    let mut has_remote = false;
+    let mut approve_for_me = false;
     let mut resume = false;
     let mut id = None;
     while let Some(arg) = args.next() {
-        let model = match arg {
-            "--model" | "-m" => args.next()?,
-            "resume" if !resume => {
+        let (option, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(key, value)| (key, Some(value)));
+        let (seen, value) = match option {
+            "--model" | "-m" => (&mut has_model, inline),
+            "--remote" if !resume => (&mut has_remote, inline),
+            "--profile" | "-p" if !resume => (&mut has_profile, inline),
+            "--approve-for-me" if !resume && !approve_for_me && inline.is_none() => {
+                approve_for_me = true;
+                continue;
+            }
+            "resume" if !resume && inline.is_none() => {
                 resume = true;
                 continue;
             }
@@ -229,14 +241,15 @@ fn resumed_id(arguments: &[String]) -> Option<&str> {
                 id = Some(arg);
                 continue;
             }
-            _ => arg
-                .strip_prefix("--model=")
-                .or_else(|| arg.strip_prefix("-m"))?,
+            _ if arg.starts_with("-m") => (&mut has_model, arg.strip_prefix("-m")),
+            _ if !resume && arg.starts_with("-p") => (&mut has_profile, arg.strip_prefix("-p")),
+            _ => return None,
         };
-        if has_model || model.is_empty() || model.starts_with('-') || model == "=" {
+        let value = value.or_else(|| args.next())?;
+        if *seen || value.is_empty() || value.starts_with('-') {
             return None;
         }
-        has_model = true;
+        *seen = true;
     }
     let session_id = id?;
     (session_id.len() == 36
@@ -679,6 +692,47 @@ mod recovery_tests {
             vec!["other", "resume", id],
             vec!["codex", "resume", "01234567-89ab-4cde-8fab-0123456789ag"],
         ] {
+            assert_eq!(resumed_id(&arguments(&values)), None, "{values:?}");
+        }
+    }
+
+    #[test]
+    fn recovery_accepts_launch_options_before_an_idle_resume() {
+        let id = "01234567-89ab-4cde-8fab-0123456789ab";
+        for flags in [
+            vec!["--remote", "unix://", "-p", "build", "--approve-for-me"],
+            vec!["--profile", "work", "--approve-for-me", "--remote=unix://"],
+            vec![
+                "--approve-for-me",
+                "--remote",
+                "unix:///tmp/service",
+                "--profile=work",
+            ],
+            vec!["--remote", "unix://", "--approve-for-me", "-pwork"],
+            vec!["--profile=other", "--remote=unix://", "--approve-for-me"],
+            vec!["--approve-for-me", "-p", "other", "--remote=unix://"],
+            vec!["--approve-for-me"],
+            vec!["--profile", "resume"],
+            vec!["--remote", "unix://"],
+        ] {
+            let mut values = vec!["codex"];
+            values.extend(flags);
+            values.extend(["resume", id, "--model", "example"]);
+            assert_eq!(resumed_id(&arguments(&values)), Some(id), "{values:?}");
+            values.push("continue");
+            assert_eq!(resumed_id(&arguments(&values)), None, "{values:?}");
+        }
+        for flags in [
+            vec!["--remote"],
+            vec!["--profile="],
+            vec!["--profile", "--approve-for-me"],
+            vec!["--approve-for-me=no"],
+            vec!["-p", "one", "--profile", "two"],
+            vec!["--remote=unix://", "--remote", "unix://"],
+        ] {
+            let mut values = vec!["codex"];
+            values.extend(flags);
+            values.extend(["resume", id]);
             assert_eq!(resumed_id(&arguments(&values)), None, "{values:?}");
         }
     }
