@@ -22,10 +22,8 @@ jobs:
         uses: actions/checkout@v7
       - name: Get Rust
         uses: dtolnay/rust-toolchain@stable
-      - name: Get Ghostty and iTerm2, whose dictionaries the AppleScript needs
-        run: |
-          brew install --cask ghostty iterm2
-          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/Ghostty.app /Applications/iTerm.app
+      - name: Get the Ghostty and iTerm2 dictionaries the AppleScript needs
+        run: .github/stand-in-terminals
       - name: Check the AppleScript and the tests
         run: ./check test
 

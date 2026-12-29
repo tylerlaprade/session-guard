@@ -1,0 +1,45 @@
+#!/bin/bash
+set -euo pipefail
+
+lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+
+get() {
+  local attempt
+  for attempt in 1 2 3; do
+    "$@" && return
+    echo "attempt $attempt of 3 failed: $*" >&2
+    sleep $((attempt * 5))
+  done
+  return 1
+}
+
+latest_release() {
+  get git ls-remote --tags --refs "https://github.com/$1" 'v*' |
+    sed -nE 's|.*refs/tags/(v[0-9]+(\.[0-9]+)+)$|\1|p' | sort -V | tail -1
+}
+
+stand_in() {
+  local app=$1 bundle_id=$2 repository=$3 dictionary=$4 release contents
+  if [[ -e $app ]]; then
+    echo "$app is already installed" >&2
+    return 1
+  fi
+  release=$(set -e; latest_release "$repository")
+  contents=$app/Contents
+  mkdir -p "$contents/MacOS" "$contents/Resources"
+  get curl -fsSL -o "$contents/Resources/Terminal.sdef" \
+    "https://raw.githubusercontent.com/$repository/$release/$dictionary"
+  cp /usr/bin/true "$contents/MacOS/stand-in"
+  plutil -create xml1 "$contents/Info.plist"
+  plutil -insert CFBundleIdentifier -string "$bundle_id" "$contents/Info.plist"
+  plutil -insert CFBundleName -string "$(basename "$app" .app)" "$contents/Info.plist"
+  plutil -insert CFBundlePackageType -string APPL "$contents/Info.plist"
+  plutil -insert CFBundleExecutable -string stand-in "$contents/Info.plist"
+  plutil -insert NSAppleScriptEnabled -bool true "$contents/Info.plist"
+  plutil -insert OSAScriptingDefinition -string Terminal.sdef "$contents/Info.plist"
+  "$lsregister" -f "$app"
+  echo "$app has the dictionary of $repository $release"
+}
+
+stand_in "${1:-/Applications}/Ghostty.app" com.mitchellh.ghostty ghostty-org/ghostty macos/Ghostty.sdef
+stand_in "${1:-/Applications}/iTerm.app" com.googlecode.iterm2 gnachman/iTerm2 iTerm2.sdef

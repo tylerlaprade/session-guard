@@ -15,7 +15,7 @@ read -ra clippy <<<"${CARGO_CLIPPY:-cargo clippy}"
 lint() {
   local targets=() target
   [[ $OSTYPE == linux* ]] && targets=(aarch64-apple-darwin x86_64-apple-darwin)
-  run shellcheck check src/grok_register.sh
+  run shellcheck check src/grok_register.sh .github/stand-in-terminals
   [[ -d node_modules/solid-js ]] || run npm ci
   run biome check --error-on-warnings
   run cargo fmt --check
