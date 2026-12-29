@@ -1260,10 +1260,10 @@ fn untouched_tab(
     anyhow::ensure!(processes.waits_at_prompt(shell), "its tab is busy");
     let tty = processes.tty(shell).context("its tab has no terminal")?;
     anyhow::ensure!(
-        typed.is_the_last_input(process::last_read(tty)?),
+        typed.is_the_last_input(process::last_read(&tty)?),
         "its shell has not read the line, or has read something typed after it"
     );
-    Ok(tty.to_string())
+    Ok(tty)
 }
 
 type Reopening<R> = (SessionRecord, Result<R>, Option<Result<()>>);
@@ -1479,7 +1479,7 @@ impl InViewTab {
             .into_iter()
             .find(|session| session.session_id == session_id)
             .and_then(|session| session.shell_pid)
-            .and_then(|shell| processes.tty(shell).map(str::to_string))
+            .and_then(|shell| processes.tty(shell))
             .context("the tab in view has no terminal to find it by")?;
         adapter.return_in_view_tab(&tty, stood_before)
     }
@@ -1865,11 +1865,21 @@ fn wait_for_restore_owner(
     session_id: &str,
     tab: Option<&str>,
 ) -> Result<i32> {
+    wait_for_restore_owner_within(RESTORE_RECEIPT_TIMEOUT, path, session_id, tab)
+}
+
+fn wait_for_restore_owner_within(
+    bound: std::time::Duration,
+    path: &std::path::Path,
+    session_id: &str,
+    tab: Option<&str>,
+) -> Result<i32> {
     // Start times count whole seconds, and the tab was opened before this.
     let typed_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
     let found = tab.map_or(Found::Since(typed_at), Found::InTab);
-    let deadline = Instant::now() + RESTORE_RECEIPT_TIMEOUT;
+    let deadline = Instant::now() + bound;
     for attempt in 0_u32.. {
+        let last_look = Instant::now() >= deadline;
         let processes = ProcessSnapshot::capture()?;
         let sessions = sessions::read_sessions(path)?;
         let Some(session) = sessions
@@ -1883,14 +1893,14 @@ fn wait_for_restore_owner(
         }) {
             return Ok(owner);
         }
-        if attempt % 5 == 4
+        if (attempt % 5 == 4 || last_look)
             && let Some(tool) = process::list_processes()
                 .ok()
                 .and_then(|listed| running(session, found, &listed))
         {
             return adopt(path, session_id, session.tool, tool).map(|()| tool);
         }
-        if Instant::now() >= deadline {
+        if last_look {
             anyhow::bail!("restored tab did not register a live owner for {session_id}");
         }
         thread::sleep(Duration::from_millis(100));
@@ -2179,7 +2189,7 @@ fn reopen_killed_tool(pid: i32, started: Option<&str>, exit: process::ProcessExi
             .shell_pid
             .filter(|_| session_shell_is_alive(&session, &processes))
             .filter(|shell| processes.in_foreground(*shell))
-            .and_then(|shell| processes.tty(shell).map(str::to_string));
+            .and_then(|shell| processes.tty(shell));
         if let Some(tty) = at_prompt {
             break tty;
         }
@@ -2780,7 +2790,7 @@ fn reopen_in_living_tabs(processes: &ProcessSnapshot) -> Result<Vec<SessionRecor
                 continue;
             }
         };
-        let (retyped, typed) = retype_crashed(&path, adapter.as_ref(), &session, tty, line);
+        let (retyped, typed) = retype_crashed(&path, adapter.as_ref(), &session, &tty, line);
         match retyped {
             Retype::Reopened => reopened.push(session),
             Retype::OwnerPending => did_not_come_up.push((kind, session, typed)),
@@ -2975,7 +2985,7 @@ fn record_tab_positions(processes: &ProcessSnapshot) -> Result<()> {
         (session.state == SessionState::Active && session_is_alive(session, processes))
             .then(|| processes.tty(session.shell_pid?))
             .flatten()
-            .and_then(|tty| by_tty.get(tty).copied())
+            .and_then(|tty| by_tty.get(&tty).copied())
     };
     let path = paths::sessions_file()?;
     if !sessions::read_sessions(&path)?.iter().any(|session| {
@@ -3096,13 +3106,13 @@ fn read_daemon_heartbeat_at(path: &std::path::Path) -> Result<Option<DaemonHeart
 }
 
 fn write_daemon_heartbeat() -> Result<()> {
-    fs::write(
-        paths::daemon_heartbeat()?,
-        serde_json::to_vec(&DaemonHeartbeat {
+    lockout::write_json(
+        &paths::daemon_heartbeat()?,
+        &DaemonHeartbeat {
             timestamp: jiff::Timestamp::now(),
             boot_id: process::boot_identifier(),
             reader: Some(ReaderIdentity::current()?),
-        })?,
+        },
     )
     .context("failed to write daemon heartbeat")
 }
@@ -3114,8 +3124,7 @@ fn publish_reader_identity(path: &std::path::Path) -> Result<()> {
         reader: None,
     });
     heartbeat.reader = Some(ReaderIdentity::current()?);
-    fs::write(path, serde_json::to_vec(&heartbeat)?)
-        .context("failed to publish daemon reader identity")
+    lockout::write_json(path, &heartbeat).context("failed to publish daemon reader identity")
 }
 
 pub(crate) fn reader_is_ready(previous: &[(i32, String)]) -> Result<bool> {
@@ -3168,12 +3177,13 @@ pub fn monitor_once() -> Result<MonitorSummary> {
 
 pub fn running_daemon_pid() -> Result<Option<i32>> {
     let pid_path = paths::daemon_pid()?;
-    if !pid_path.exists() {
-        return Ok(None);
-    }
-
-    let contents = fs::read_to_string(&pid_path)
-        .with_context(|| format!("failed to read {}", pid_path.display()))?;
+    let contents = match fs::read_to_string(&pid_path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", pid_path.display()));
+        }
+    };
     let Ok(pid) = contents.trim().parse::<i32>() else {
         return Ok(None);
     };
@@ -5148,6 +5158,25 @@ mod tests {
             after.reader.unwrap().pid,
             i32::try_from(std::process::id()).unwrap()
         );
+    }
+
+    #[test]
+    fn a_new_heartbeat_replaces_the_old_file_rather_than_emptying_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon-heartbeat");
+        let valid = r#"{"timestamp":"2026-12-10T12:34:56Z","boot_id":"old-boot","reader":null}"#;
+        fs::write(&path, valid).unwrap();
+        let being_read = fs::File::open(&path).unwrap();
+        publish_reader_identity(&path).unwrap();
+        assert_eq!(std::io::read_to_string(being_read).unwrap(), valid);
+        assert!(
+            read_daemon_heartbeat_at(&path)
+                .unwrap()
+                .unwrap()
+                .reader
+                .is_some()
+        );
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]

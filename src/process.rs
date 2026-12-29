@@ -483,10 +483,8 @@ pub fn process_start_identity(pid: i32) -> Result<String> {
         )
     };
     if written != size {
-        anyhow::bail!(
-            "kernel could not inspect start time for pid {pid}: {}",
-            std::io::Error::last_os_error()
-        );
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("kernel could not inspect start time for pid {pid}"));
     }
     let info = unsafe { info.assume_init() };
     let timestamp = i64::try_from(info.pbi_start_tvsec)?;
@@ -536,7 +534,7 @@ pub struct ProcessSnapshot {
     /// pid -> (start identity, lowercased command name)
     processes: std::collections::HashMap<i32, (String, String)>,
     /// pid -> controlling terminal device, for processes that have one.
-    ttys: std::collections::HashMap<i32, String>,
+    ttys: std::collections::HashMap<i32, libc::dev_t>,
     /// Processes in their terminal's foreground process group.
     foreground: std::collections::HashSet<i32>,
 }
@@ -556,7 +554,6 @@ impl ProcessSnapshot {
 
         let mut processes = std::collections::HashMap::new();
         let mut ttys = std::collections::HashMap::new();
-        let mut devices = std::collections::HashMap::new();
         let mut foreground = std::collections::HashSet::new();
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             let mut parts = line.split_whitespace();
@@ -580,11 +577,8 @@ impl ProcessSnapshot {
             let Some(device) = parts.next() else {
                 continue;
             };
-            let tty = devices
-                .entry(device.to_string())
-                .or_insert_with(|| terminal_device(device));
-            if let Some(tty) = tty {
-                ttys.insert(pid, tty.clone());
+            if let Some(tty) = terminal_device(device) {
+                ttys.insert(pid, tty);
             }
             let comm = parts.collect::<Vec<_>>().join(" ").to_ascii_lowercase();
             processes.insert(pid, (start.join(" "), comm));
@@ -604,10 +598,10 @@ impl ProcessSnapshot {
     }
 
     pub fn tty_has_foreground_job(&self, shell: i32) -> bool {
-        self.tty(shell).is_some_and(|tty| {
+        self.ttys.get(&shell).is_some_and(|tty| {
             self.foreground
                 .iter()
-                .any(|pid| *pid != shell && self.tty(*pid) == Some(tty))
+                .any(|pid| *pid != shell && self.ttys.get(pid) == Some(tty))
         })
     }
 
@@ -616,8 +610,9 @@ impl ProcessSnapshot {
     }
 
     pub fn login_shell_in_front(&self, tty: &str) -> Option<i32> {
+        let tty = device_at(tty)?;
         self.foreground.iter().copied().find(|pid| {
-            self.tty(*pid) == Some(tty)
+            self.ttys.get(pid) == Some(&tty)
                 && self
                     .processes
                     .get(pid)
@@ -625,8 +620,8 @@ impl ProcessSnapshot {
         })
     }
 
-    pub fn tty(&self, pid: i32) -> Option<&str> {
-        self.ttys.get(&pid).map(String::as_str)
+    pub fn tty(&self, pid: i32) -> Option<String> {
+        device_path(*self.ttys.get(&pid)?)
     }
 
     pub fn is_alive(&self, pid: i32) -> bool {
@@ -683,9 +678,14 @@ impl ProcessSnapshot {
     }
 }
 
-fn terminal_device(device: &str) -> Option<String> {
+fn terminal_device(device: &str) -> Option<libc::dev_t> {
     let (major, minor) = device.split_once('/')?;
-    device_path(libc::makedev(major.parse().ok()?, minor.parse().ok()?))
+    Some(libc::makedev(major.parse().ok()?, minor.parse().ok()?))
+}
+
+fn device_at(path: &str) -> Option<libc::dev_t> {
+    use std::os::unix::fs::MetadataExt;
+    libc::dev_t::try_from(std::fs::metadata(path).ok()?.rdev()).ok()
 }
 
 fn device_path(device: libc::dev_t) -> Option<String> {
@@ -749,6 +749,14 @@ pub(crate) fn observed_identity(
         Ok(actual_start) if actual_start == expected_start => ProcessIdentityStatus::Alive,
         // The PID exists but belongs to a process started at a different time.
         Ok(_) => ProcessIdentityStatus::Gone,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error)
+                == Some(libc::ESRCH) =>
+        {
+            ProcessIdentityStatus::Gone
+        }
         Err(_) => ProcessIdentityStatus::Unknown,
     }
 }
@@ -1209,6 +1217,39 @@ mod tests {
     }
 
     #[test]
+    fn a_process_that_exited_is_gone_before_its_parent_collects_it() {
+        let mut child = Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let started = process_start_identity(pid).unwrap();
+        assert_eq!(
+            process_identity_status(pid, &started),
+            ProcessIdentityStatus::Alive
+        );
+        drop(child.stdin.take());
+        let mut exited = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        assert_eq!(
+            unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id(),
+                    exited.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            },
+            0
+        );
+        assert!(pid_is_alive(pid));
+        assert_eq!(
+            process_identity_status(pid, &started),
+            ProcessIdentityStatus::Gone
+        );
+        child.wait().unwrap();
+    }
+
+    #[test]
     fn snapshot_agrees_with_per_pid_identity() {
         let pid = std::process::id() as i32;
         let snapshot = ProcessSnapshot::capture().unwrap();
@@ -1230,7 +1271,7 @@ mod tests {
             .unwrap();
         let snapshot = ProcessSnapshot::capture().unwrap();
         let listed = String::from_utf8(output.stdout).unwrap();
-        let mut compared = 0;
+        let mut named = std::collections::HashSet::new();
         for line in listed.lines() {
             let fields: Vec<&str> = line.split_whitespace().collect();
             let [pid, start @ .., tty] = fields.as_slice() else {
@@ -1241,10 +1282,19 @@ mod tests {
                 continue;
             }
             let expected = (*tty != "??").then(|| format!("/dev/{tty}"));
-            assert_eq!(snapshot.tty(pid), expected.as_deref(), "{line}");
-            compared += 1;
+            let name = (!named.contains(tty)).then(|| snapshot.tty(pid));
+            let device = expected.as_deref().and_then(device_at);
+            let closed_since = expected.is_some() && device.is_none();
+            if closed_since {
+                continue;
+            }
+            assert_eq!(snapshot.ttys.get(&pid).copied(), device, "{line}");
+            if let Some(name) = name {
+                assert_eq!(name, expected, "{line}");
+                named.insert(*tty);
+            }
         }
-        assert!(compared > 0);
+        assert!(!named.is_empty());
     }
 
     #[test]

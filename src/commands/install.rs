@@ -8,7 +8,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+const DAEMON_LOOKS: u32 = 200;
+const DAEMON_LOOK_INTERVAL: Duration = Duration::from_millis(50);
 
 pub fn run(terminal: TerminalKind) -> Result<()> {
     run_with_readers(terminal, &running_readers()?)
@@ -217,27 +220,23 @@ fn stop_previous_daemon(readers: &[(i32, String)]) -> Result<()> {
             }
         }
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while readers.iter().any(|(pid, started)| {
-        process::process_identity_status(*pid, started) != process::ProcessIdentityStatus::Gone
-    }) {
-        if Instant::now() >= deadline {
-            anyhow::bail!("previous daemon has not stopped; hooks were not changed");
+    for _ in 0..DAEMON_LOOKS {
+        if readers.iter().all(|(pid, started)| {
+            process::process_identity_status(*pid, started) == process::ProcessIdentityStatus::Gone
+        }) {
+            return Ok(());
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(DAEMON_LOOK_INTERVAL);
     }
-    Ok(())
+    anyhow::bail!("previous daemon has not stopped; hooks were not changed")
 }
 
 fn wait_for_current_daemon(previous: &[(i32, String)]) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    for _ in 0..DAEMON_LOOKS {
         if commands::daemon::reader_is_ready(previous)? {
             return Ok(());
         }
-        if Instant::now() >= deadline {
-            anyhow::bail!("the new daemon did not start; new hooks were not published");
-        }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(DAEMON_LOOK_INTERVAL);
     }
+    anyhow::bail!("the new daemon did not start; new hooks were not published")
 }

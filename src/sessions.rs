@@ -616,8 +616,7 @@ fn write_pending_attaches(path: &Path, pending: &[String]) -> Result<()> {
             Ok(()) | Err(_) => Ok(()),
         };
     }
-    fs::write(path, serde_json::to_vec(pending)?)
-        .with_context(|| format!("failed to write {}", path.display()))
+    crate::lockout::write_json(path, &pending)
 }
 
 fn claim_pending_attach(path: &Path, session_id: &str) -> Result<bool> {
