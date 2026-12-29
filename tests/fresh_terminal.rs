@@ -1,4 +1,5 @@
 mod common;
+mod waiting;
 
 use fs2::FileExt;
 use serde_json::{Value, json};
@@ -7,8 +8,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::process::{Child, Command};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const STARTUP: &str = r"if [[ $ZSH_EVAL_CONTEXT == file && -o login && -o interactive &&
       -z $ZSH_EXECUTION_STRING && $TERM_PROGRAM == ghostty ]] &&
@@ -205,57 +205,47 @@ impl Terminal {
     fn answer_offer(&self, answer: &Value) {
         let offer_file = self.offer_file();
         let lock_file = offer_file.with_extension("lock");
-        Self::wait_for(
-            "the tab's offer",
-            || {
-                let lock = match File::open(&lock_file) {
-                    Ok(lock) => lock,
-                    Err(error) if error.kind() == ErrorKind::NotFound => return false,
-                    Err(error) => panic!("failed to open the tab offer lock: {error}"),
-                };
-                match lock.try_lock_exclusive() {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => return false,
-                    Err(error) => panic!("failed to lock the tab offer: {error}"),
+        waiting::until("the tab's offer", Duration::from_secs(5), || {
+            let lock = match File::open(&lock_file) {
+                Ok(lock) => lock,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err("no lock file".to_string());
                 }
-                let contents = match fs::read(&offer_file) {
-                    Ok(contents) => contents,
-                    Err(error) if error.kind() == ErrorKind::NotFound => return false,
-                    Err(error) => panic!("failed to read the tab offer: {error}"),
-                };
-                let mut offer: Value = serde_json::from_slice(&contents).unwrap();
-                offer["answer"] = answer.clone();
-                fs::write(&offer_file, offer.to_string()).unwrap();
-                true
-            },
-            Duration::from_secs(5),
-        );
-    }
-
-    fn wait_for(what: &str, done: impl Fn() -> bool, within: Duration) {
-        let deadline = Instant::now() + within;
-        while !done() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            thread::sleep(Duration::from_millis(50));
-        }
+                Err(error) => panic!("failed to open the tab offer lock: {error}"),
+            };
+            match lock.try_lock_exclusive() {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    return Err("locked".to_string());
+                }
+                Err(error) => panic!("failed to lock the tab offer: {error}"),
+            }
+            let contents = match fs::read(&offer_file) {
+                Ok(contents) => contents,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err("no offer".to_string());
+                }
+                Err(error) => panic!("failed to read the tab offer: {error}"),
+            };
+            let mut offer: Value = serde_json::from_slice(&contents).unwrap();
+            offer["answer"] = answer.clone();
+            fs::write(&offer_file, offer.to_string()).unwrap();
+            Ok(())
+        });
     }
 
     fn until(&mut self, text: &str) {
-        // A shared CI runner can take several seconds to start a login zsh.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !self.output.contains(text) {
+        waiting::until(&format!("{text:?}"), Duration::from_secs(30), || {
             let mut buffer = [0; 4096];
-            if let Ok(count) = self.master.as_mut().unwrap().read(&mut buffer) {
+            while let Ok(count @ 1..) = self.master.as_mut().unwrap().read(&mut buffer) {
                 self.output
                     .push_str(&String::from_utf8_lossy(&buffer[..count]));
             }
-            assert!(
-                Instant::now() < deadline,
-                "expected {text:?}: {}",
-                self.output
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+            self.output
+                .contains(text)
+                .then_some(())
+                .ok_or_else(|| self.output.clone())
+        });
     }
 
     fn records(&self) -> Value {

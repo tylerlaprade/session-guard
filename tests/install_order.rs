@@ -1,10 +1,12 @@
+mod waiting;
+
 use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 struct Fixture {
     directory: tempfile::TempDir,
@@ -89,20 +91,15 @@ else:
     }
 
     fn wait_pid(&self, previous: Option<u32>) -> u32 {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Ok(text) = fs::read_to_string(self.pid_file())
-                && let Ok(pid) = text.trim().parse::<u32>()
-                && Some(pid) != previous
-            {
-                return pid;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "daemon did not publish a new owner"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+        waiting::until("a new daemon's pid", Duration::from_secs(10), || {
+            let published = fs::read_to_string(self.pid_file()).unwrap_or_default();
+            published
+                .trim()
+                .parse()
+                .ok()
+                .filter(|pid| Some(*pid) != previous)
+                .ok_or(published)
+        })
     }
 
     fn old_reader(&self) -> Child {
@@ -115,18 +112,20 @@ else:
             .spawn()
             .unwrap();
         assert_eq!(self.wait_pid(None), child.id());
-        let ready = self
+        let log = self
             .directory
             .path()
-            .join(".config/session-guard/daemon-heartbeat");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !ready.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "previous reader never became ready"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+            .join(".config/session-guard/daemon.log");
+        waiting::until(
+            "the previous reader to finish starting",
+            Duration::from_secs(10),
+            || {
+                let log = fs::read_to_string(&log).unwrap_or_default();
+                log.contains("live tools for a kill")
+                    .then_some(())
+                    .ok_or(log)
+            },
+        );
         child
     }
 }
@@ -139,8 +138,10 @@ impl Drop for Fixture {
             unsafe {
                 libc::kill(pid, libc::SIGTERM);
             }
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
+            for _ in 0..250 {
+                if unsafe { libc::kill(pid, 0) } != 0 {
+                    break;
+                }
                 thread::sleep(Duration::from_millis(20));
             }
         }
@@ -226,7 +227,8 @@ fn a_same_path_process_with_the_old_heartbeat_cannot_publish_new_hooks() {
     let result = fixture.command().arg("install-hooks").output().unwrap();
     reaped.join().unwrap();
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("new daemon did not start"));
+    let refusal = String::from_utf8_lossy(&result.stderr);
+    assert!(refusal.contains("new daemon did not start"), "{refusal}");
     assert!(
         !fixture
             .directory

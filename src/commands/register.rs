@@ -385,36 +385,39 @@ mod tests {
         i32::try_from(std::process::id()).unwrap()
     }
 
+    fn first_child(shell: i32) -> i32 {
+        crate::waiting::until(
+            "the shell's child",
+            std::time::Duration::from_secs(5),
+            || {
+                process::child_pids(shell)
+                    .first()
+                    .copied()
+                    .ok_or_else(|| format!("shell {shell} has none"))
+            },
+        )
+    }
+
     /// A tool started under a shell; returns it with its pid and its shell's.
     fn tool_under_a_shell() -> (std::process::Child, i32, i32) {
         let shell = std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 30 & wait"])
+            .args(["-c", "sleep 600 & wait"])
             .spawn()
             .unwrap();
         let shell_pid = i32::try_from(shell.id()).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let tool = loop {
-            if let Some(&tool) = process::child_pids(shell_pid).first() {
-                break tool;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the tool never started"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
-        (shell, tool, shell_pid)
+        (shell, first_child(shell_pid), shell_pid)
     }
 
     #[test]
     fn a_tool_is_owned_by_the_shell_it_was_started_from() {
         let (mut shell, tool, shell_pid) = tool_under_a_shell();
-        assert_eq!(owning_shell(tool), Some(shell_pid));
+        let owner = owning_shell(tool);
         unsafe {
             libc::kill(tool, libc::SIGKILL);
         }
         let _ = shell.kill();
         let _ = shell.wait();
+        assert_eq!(owner, Some(shell_pid));
     }
 
     fn transcript(dir: &tempfile::TempDir, source: &serde_json::Value) -> PathBuf {
@@ -570,7 +573,7 @@ mod tests {
     fn a_hook_is_emitted_by_the_parent_of_its_session_leader() {
         use std::os::unix::process::CommandExt;
         let mut command = std::process::Command::new("/bin/sh");
-        command.args(["-c", "/bin/sleep 30; :"]);
+        command.args(["-c", "/bin/sleep 600; :"]);
         unsafe {
             command.pre_exec(|| {
                 libc::setsid();
@@ -579,20 +582,11 @@ mod tests {
         }
         let mut hook_shell = command.spawn().unwrap();
         let shell_pid = i32::try_from(hook_shell.id()).unwrap();
-        let mut hook = None;
-        for _ in 0..100 {
-            hook = process::child_pids(shell_pid).first().copied();
-            if hook.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let emitters = (hook_emitter(shell_pid), hook.and_then(hook_emitter));
-        if let Some(hook) = hook {
-            let _ = std::process::Command::new("/bin/kill")
-                .arg(hook.to_string())
-                .status();
-        }
+        let hook = first_child(shell_pid);
+        let emitters = (hook_emitter(shell_pid), hook_emitter(hook));
+        let _ = std::process::Command::new("/bin/kill")
+            .arg(hook.to_string())
+            .status();
         hook_shell.kill().unwrap();
         hook_shell.wait().unwrap();
         assert_eq!(emitters, (Some(own_pid()), Some(own_pid())));

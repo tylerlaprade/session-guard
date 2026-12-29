@@ -136,6 +136,7 @@ fn retire_after_clean_exit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parked::Parked;
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -144,8 +145,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("sessions.json");
         let last = directory.path().join("last.json");
-        let mut shell = Command::new("/bin/sleep").arg("60").spawn().unwrap();
-        let shell_pid = shell.id() as i32;
+        let shell = Parked(Command::new("/bin/sleep").arg("3600").spawn().unwrap());
+        let shell_pid = shell.0.id() as i32;
         let mut record = SessionRecord::new(
             crate::tool("codex"),
             "served-tui".to_string(),
@@ -161,8 +162,7 @@ mod tests {
         let retire = retire_after_clean_exit(&record, &before, None);
         sessions::register(&path, record.clone()).unwrap();
         deregister::end_owned_record(&path, &last, &record, retire).unwrap();
-        shell.kill().unwrap();
-        shell.wait().unwrap();
+        drop(shell);
         let after = process::ProcessSnapshot::capture().unwrap();
         let records = sessions::read_sessions(&path).unwrap();
         assert!(!retire);

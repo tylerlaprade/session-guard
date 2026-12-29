@@ -1,13 +1,17 @@
 mod common;
+mod parked;
 mod stand_in;
+mod waiting;
 
+use fs2::FileExt;
 use jiff::{SignedDuration as Age, Timestamp};
+use parked::Parked;
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 struct Daemon {
     child: Child,
@@ -88,7 +92,7 @@ elif "initialInput" in script:
     let log = bin.join("log");
     fs::write(
         &log,
-        "#!/bin/sh\n[ \"$1\" = stream ] && exec sleep 60\nexit 0\n",
+        "#!/bin/sh\n[ \"$1\" = stream ] && exec sleep 600\nexit 0\n",
     )
     .unwrap();
     fs::set_permissions(&log, fs::Permissions::from_mode(0o755)).unwrap();
@@ -213,49 +217,50 @@ fn run_startup(
         launcher_pid: home.join("launcher.pid"),
         terminal: Some(terminal),
     };
-    let mut deadline = Instant::now() + Duration::from_secs(30);
     let mut first_owner = None;
     loop {
-        let log = fs::read_to_string(config.join("daemon.log")).unwrap_or_default();
-        if log.matches("Restored ").count() > usize::from(first_owner.is_some()) {
-            let records: Value =
-                serde_json::from_slice(&fs::read(config.join("active-sessions.json")).unwrap())
-                    .unwrap();
-            if !spare
-                && pending
-                && boot_id == "previous-boot"
-                && !matches!(transcript, Transcript::NeverWritten)
-            {
-                let record = &records[0];
-                assert_eq!(record["state"], "active");
-                assert_eq!(record["restore_pending"], false);
-                assert_ne!(record["pid"], 2_147_483_647);
-                assert_ne!(record["shell_pid"], 2_147_483_646);
-                assert_ne!(record["pid_started_at"].as_str().unwrap(), "");
-                assert_eq!(record["dead_at"], Value::Null);
-                let owner = record["shell_pid"].as_i64().unwrap() as i32;
-                if first_owner.is_none() {
-                    daemon.child.kill().unwrap();
-                    daemon.child.wait().unwrap();
-                    unsafe {
-                        libc::kill(-owner, libc::SIGKILL);
-                    }
-                    fs::write(
-                        config.join("daemon-heartbeat"),
-                        json!({"timestamp": now, "boot_id": "another-boot"}).to_string(),
-                    )
-                    .unwrap();
-                    first_owner = Some(owner);
-                    daemon.child = spawn();
-                    deadline = Instant::now() + Duration::from_secs(30);
-                    continue;
-                }
-                assert_ne!(Some(owner), first_owner);
+        let log = waiting::until("the startup to finish", Duration::from_secs(30), || {
+            let log = read(&config.join("daemon.log"));
+            if log.matches("Restored ").count() > usize::from(first_owner.is_some()) {
+                Ok(log)
+            } else {
+                Err(log)
             }
-            return (log, records);
+        });
+        let records: Value =
+            serde_json::from_slice(&fs::read(config.join("active-sessions.json")).unwrap())
+                .unwrap();
+        if !spare
+            && pending
+            && boot_id == "previous-boot"
+            && !matches!(transcript, Transcript::NeverWritten)
+        {
+            let record = &records[0];
+            assert_eq!(record["state"], "active");
+            assert_eq!(record["restore_pending"], false);
+            assert_ne!(record["pid"], 2_147_483_647);
+            assert_ne!(record["shell_pid"], 2_147_483_646);
+            assert_ne!(record["pid_started_at"].as_str().unwrap(), "");
+            assert_eq!(record["dead_at"], Value::Null);
+            let owner = record["shell_pid"].as_i64().unwrap() as i32;
+            if first_owner.is_none() {
+                daemon.child.kill().unwrap();
+                daemon.child.wait().unwrap();
+                unsafe {
+                    libc::kill(-owner, libc::SIGKILL);
+                }
+                fs::write(
+                    config.join("daemon-heartbeat"),
+                    json!({"timestamp": now, "boot_id": "another-boot"}).to_string(),
+                )
+                .unwrap();
+                first_owner = Some(owner);
+                daemon.child = spawn();
+                continue;
+            }
+            assert_ne!(Some(owner), first_owner);
         }
-        assert!(Instant::now() < deadline, "startup did not finish: {log}");
-        thread::sleep(Duration::from_millis(50));
+        return (log, records);
     }
 }
 
@@ -345,16 +350,6 @@ fn restarting_only_the_daemon_does_not_reopen_observed_deaths() {
     );
 }
 
-/// A tool parked in a tab until the test ends.
-struct Parked(Child);
-
-impl Drop for Parked {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 #[test]
 fn a_session_already_running_is_owned_and_a_restore_that_never_came_up_is_reported() {
     let directory = tempfile::tempdir().unwrap();
@@ -404,15 +399,14 @@ fn a_session_already_running_is_owned_and_a_restore_that_never_came_up_is_report
         launcher_pid: home.join("launcher.pid"),
         terminal: Some(terminal),
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let log = loop {
-        let log = fs::read_to_string(config.join("daemon.log")).unwrap_or_default();
+    let log = waiting::until("the startup to finish", Duration::from_secs(30), || {
+        let log = read(&config.join("daemon.log"));
         if log.contains(&format!("failed to restore {never_came_up}")) {
-            break log;
+            Ok(log)
+        } else {
+            Err(log)
         }
-        assert!(Instant::now() < deadline, "startup did not finish: {log}");
-        thread::sleep(Duration::from_millis(50));
-    };
+    });
     assert!(
         log.contains(&format!(
             "already running, so owned rather than reopened: codex {running}"
@@ -582,15 +576,14 @@ fn rex_confirms_each_tool_in_the_tab_it_was_typed_into_however_long_its_wait_cam
         launcher_pid: home.join("launcher.pid"),
         terminal: None,
     };
-    let deadline = Instant::now() + Duration::from_secs(40);
-    let log = loop {
-        let log = fs::read_to_string(config.join("daemon.log")).unwrap_or_default();
+    let log = waiting::until("the startup to finish", Duration::from_secs(40), || {
+        let log = read(&config.join("daemon.log"));
         if log.contains(&format!("failed to restore {never_came_up}")) {
-            break log;
+            Ok(log)
+        } else {
+            Err(log)
         }
-        assert!(Instant::now() < deadline, "startup did not finish: {log}");
-        thread::sleep(Duration::from_millis(50));
-    };
+    });
     assert!(
         log.contains(&format!(
             "confirmed restored owner: codex {came_up_at_once}"
@@ -679,16 +672,11 @@ fn rex_types_each_claude_once_the_one_before_has_reported_its_status() {
             .and_then(|record| record["pid"].as_u64())
     };
     let wait_for = |what: &str, done: &dyn Fn() -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !done() {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {what}: {}\n{}",
-                daemon_log(),
-                typed()
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+        waiting::until(what, Duration::from_secs(30), || {
+            done()
+                .then_some(())
+                .ok_or_else(|| format!("{}\n{}", daemon_log(), typed()))
+        });
     };
 
     let told = || fs::read_to_string(home.join("told")).unwrap_or_default();
@@ -832,15 +820,9 @@ fn a_crash_whose_tab_then_closes_reopens_in_a_new_tab_while_a_closed_tab_stays_c
         terminal: None,
     };
     let wait_for = |what: &str, diagnostic: &dyn Fn() -> String, done: &dyn Fn() -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(35);
-        while !done() {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {what}: {}",
-                diagnostic()
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
+        waiting::until(what, Duration::from_secs(35), || {
+            done().then_some(()).ok_or_else(diagnostic)
+        });
     };
     let daemon_log = || fs::read_to_string(config.join("daemon.log")).unwrap_or_default();
     wait_for("the daemon to watch both tools", &daemon_log, &|| {
@@ -1039,15 +1021,9 @@ fn read(path: &std::path::Path) -> String {
 }
 
 fn wait_until(what: &str, diagnostic: &dyn Fn() -> String, done: &dyn Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(90);
-    while !done() {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {what}: {}",
-            diagnostic()
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
+    waiting::until(what, Duration::from_secs(90), || {
+        done().then_some(()).ok_or_else(diagnostic)
+    });
 }
 
 struct Restoring {
@@ -1288,15 +1264,17 @@ fn a_fresh_tab_that_took_a_restore_gets_it_typed_once_more_when_it_fails() {
     .unwrap();
     let terminal = stand_in::start(&stand_in::own_terminal(home));
     let _daemon = restoring.daemon(session, Some(terminal));
-    let answer = || serde_json::from_str::<Value>(&read(&offer)).unwrap_or_default();
-    wait_until("the offer to be filled", &|| restoring.log(), &|| {
-        answer()["answer"].is_object()
+    let line = waiting::until("the offer to be filled", Duration::from_secs(90), || {
+        let lock = fs::File::create(offer.with_extension("lock")).unwrap();
+        lock.lock_exclusive().unwrap();
+        let filled: Value = serde_json::from_str(&read(&offer)).unwrap();
+        let line = filled["answer"]["Launch"]["command"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| restoring.log())?;
+        fs::remove_file(&offer).unwrap();
+        Ok(line)
     });
-    let line = answer()["answer"]["Launch"]["command"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    fs::remove_file(&offer).unwrap();
     tab.type_keys(&format!("{line}\n"));
     restoring.wait_for("Restored 1 sessions");
     restoring.assert_logged_in_order(&[
@@ -1349,11 +1327,12 @@ fn types_only_once(
 #[test]
 fn a_slow_start_is_not_typed_again() {
     let (restoring, session, _tab) = types_only_once(
-        "sleep 20\nrun \"$@\"",
+        "while [ ! -e \"$HOME/go\" ]; do sleep 0.1; done\nrun \"$@\"",
         |_| (),
         |_, _| (),
         "its tab is closed, busy or cannot be found",
     );
+    fs::write(restoring.home().join("go"), "").unwrap();
     wait_until("the slow start", &|| restoring.log(), &|| {
         restoring.times_started(&session) > 0
     });
@@ -1377,16 +1356,38 @@ fn a_shell_that_has_not_read_the_restore_yet_is_not_typed_into_again() {
 
 #[test]
 fn a_tab_someone_has_typed_in_since_is_not_typed_into_again() {
+    let mut dots = String::new();
     let (restoring, ..) = types_only_once(
-        "exit 127",
+        ": > \"$HOME/failed\"\nexit 127",
         |_| (),
-        |_, tab| {
-            thread::sleep(Duration::from_secs(7));
+        |restoring, tab| {
+            wait_until("the restore to fail", &|| restoring.log(), &|| {
+                restoring.home().join("failed").exists()
+            });
             tab.type_keys("half a command");
+            waiting::until(
+                "the restore to be given up on",
+                Duration::from_secs(5),
+                || {
+                    thread::sleep(Duration::from_millis(500));
+                    tab.type_keys(".");
+                    dots.push('.');
+                    let log = restoring.log();
+                    if log.contains("did not come up: restored tab") {
+                        Ok(())
+                    } else {
+                        Err(log)
+                    }
+                },
+            );
         },
         "its shell has not read the line, or has read something typed after it",
     );
-    assert!(read(&restoring.home().join("block:awaited.screen")).ends_with("half a command"));
+    let screen = read(&restoring.home().join("block:awaited.screen"));
+    assert!(
+        screen.ends_with(&format!("half a command{dots}")),
+        "{screen}"
+    );
 }
 
 #[test]

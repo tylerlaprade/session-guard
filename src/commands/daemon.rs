@@ -3488,6 +3488,7 @@ mod tests {
         session.restore_pending = false;
         assert!(!needs_terminal_restore(&session, &processes));
     }
+    use crate::parked::Parked;
     use crate::sessions::SessionRecord;
     use jiff::{SignedDuration as Duration, Timestamp};
     use std::path::PathBuf;
@@ -3656,35 +3657,37 @@ mod tests {
         let mut editor = sample(Tool::editor(), "sleep-1");
         let length = unique_sleep_seconds(1);
         let typed_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
-        let mut started = std::process::Command::new("/bin/sleep")
-            .arg(&length)
-            .spawn()
-            .unwrap();
+        let started = Parked(
+            std::process::Command::new("/bin/sleep")
+                .arg(&length)
+                .spawn()
+                .unwrap(),
+        );
         editor.command = Some(vec!["/bin/sleep".into(), length]);
         let listed = process::list_processes().unwrap();
         assert_eq!(
             running(&editor, Found::Since(typed_at), &listed),
-            Some(i32::try_from(started.id()).unwrap())
+            Some(i32::try_from(started.0.id()).unwrap())
         );
-        editor.command = Some(vec!["/bin/sleep".into(), "29".into()]);
+        editor.command = Some(vec!["/bin/sleep".into(), "3600".into()]);
         assert_eq!(running(&editor, Found::Since(typed_at), &listed), None);
-        started.kill().unwrap();
-        started.wait().unwrap();
     }
 
     fn unique_sleep_seconds(test: u8) -> String {
-        format!("29.{test}{}", std::process::id())
+        format!("3600.{test}{}", std::process::id())
     }
 
     /// Codex resuming a session, as a process the kernel names `codex`:
     /// `sleep`, so the session's id is how long it runs.
-    fn parked_codex(folder: &tempfile::TempDir, session: &str) -> std::process::Child {
+    fn parked_codex(folder: &tempfile::TempDir, session: &str) -> Parked {
         let codex = folder.path().join("codex");
         std::os::unix::fs::symlink("/bin/sleep", &codex).unwrap();
-        std::process::Command::new(codex)
-            .arg(session)
-            .spawn()
-            .unwrap()
+        Parked(
+            std::process::Command::new(codex)
+                .arg(session)
+                .spawn()
+                .unwrap(),
+        )
     }
 
     #[test]
@@ -3692,30 +3695,30 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let mut session = sample(crate::tool("codex"), &unique_sleep_seconds(2));
         session.mark_recoverable();
-        let mut codex = parked_codex(&folder, &session.session_id);
+        let codex = parked_codex(&folder, &session.session_id);
         assert!(owned_where_it_runs(
             &mut session,
             &process::list_processes().unwrap()
         ));
         assert_eq!(session.state, SessionState::Active);
         assert!(!session.restore_pending);
-        assert_eq!(session.pid, Some(i32::try_from(codex.id()).unwrap()));
+        assert_eq!(session.pid, Some(i32::try_from(codex.0.id()).unwrap()));
         assert_eq!(
             session.shell_pid,
             Some(i32::try_from(std::process::id()).unwrap())
         );
-        codex.kill().unwrap();
-        codex.wait().unwrap();
     }
 
     #[test]
     fn a_process_that_only_names_the_session_leaves_it_to_its_restore() {
         let mut session = sample(crate::tool("codex"), &unique_sleep_seconds(3));
         session.mark_recoverable();
-        let mut namesake = std::process::Command::new("/bin/sleep")
-            .arg(&session.session_id)
-            .spawn()
-            .unwrap();
+        let _namesake = Parked(
+            std::process::Command::new("/bin/sleep")
+                .arg(&session.session_id)
+                .spawn()
+                .unwrap(),
+        );
         let mut editor = sample(Tool::editor(), "sleep-2");
         editor.command = Some(vec!["/bin/sleep".into(), session.session_id.clone()]);
         editor.mark_recoverable();
@@ -3726,8 +3729,6 @@ mod tests {
             assert_eq!(record.state, SessionState::Recoverable);
             assert!(record.restore_pending);
         }
-        namesake.kill().unwrap();
-        namesake.wait().unwrap();
     }
 
     #[test]
@@ -3810,16 +3811,18 @@ mod tests {
         known.pid = Some(i32::try_from(std::process::id()).unwrap());
         known.pid_started_at = process::process_start_identity(known.pid.unwrap()).ok();
         sessions::register(&path, known.clone()).unwrap();
-        let mut incoming = std::process::Command::new("/bin/sleep")
-            .arg("29")
-            .spawn()
-            .unwrap();
+        let incoming = Parked(
+            std::process::Command::new("/bin/sleep")
+                .arg("3600")
+                .spawn()
+                .unwrap(),
+        );
         assert!(
             adopt(
                 &path,
                 "own",
                 known.tool,
-                i32::try_from(incoming.id()).unwrap()
+                i32::try_from(incoming.0.id()).unwrap()
             )
             .is_err()
         );
@@ -3833,8 +3836,6 @@ mod tests {
             sessions::read_sessions(&path).unwrap()[0].state,
             SessionState::Ending
         );
-        incoming.kill().unwrap();
-        incoming.wait().unwrap();
     }
 
     #[test]
@@ -4175,6 +4176,10 @@ mod tests {
         }
     }
 
+    fn most_asks_within(bound: std::time::Duration) -> usize {
+        usize::try_from(bound.as_millis() / STATUS_POLL.as_millis()).unwrap() + 2
+    }
+
     fn typed_into_its_tab(session: &SessionRecord) -> Reopened {
         Reopened::InATab(Some(format!("block:{}", session.session_id)))
     }
@@ -4196,7 +4201,6 @@ mod tests {
         let session = sample(crate::tool("claude"), "abc");
         let reopened = typed_into_its_tab(&session);
         let wait = |terminal: &StatusStandIn, bound| {
-            let started = Instant::now();
             let reported = await_start(
                 terminal,
                 &session,
@@ -4208,26 +4212,25 @@ mod tests {
                 },
                 bound,
             );
-            (reported.unwrap().unwrap(), started.elapsed())
+            reported.unwrap().unwrap()
         };
         let on_the_third_ask = StatusStandIn::answering(|asked| Ok(asked < 3));
-        let (reported, took) = wait(&on_the_third_ask, std::time::Duration::from_secs(10));
-        assert!(reported);
-        assert!(took < std::time::Duration::from_secs(2));
+        assert!(wait(&on_the_third_ask, std::time::Duration::from_hours(1)));
         assert_eq!(
             *on_the_third_ask.asked.lock().unwrap(),
             vec![("block:abc".to_string(), 7, "claude-code".to_string()); 3]
         );
 
         let bound = std::time::Duration::from_millis(300);
-        let (reported, took) = wait(&StatusStandIn::answering(|_| Ok(true)), bound);
-        assert!(!reported);
-        assert!(took >= bound && took < bound + std::time::Duration::from_secs(1));
+        let silent = StatusStandIn::answering(|_| Ok(true));
+        let began = Instant::now();
+        assert!(!wait(&silent, bound));
+        assert!(began.elapsed() >= bound);
+        assert!(silent.times_asked() <= most_asks_within(bound));
 
         let unreadable = StatusStandIn::answering(|_| anyhow::bail!("timed out after 1s"));
-        let (reported, took) = wait(&unreadable, std::time::Duration::from_secs(10));
-        assert!(!reported);
-        assert!(took < std::time::Duration::from_secs(2));
+        assert!(!wait(&unreadable, std::time::Duration::from_hours(1)));
+        assert_eq!(unreadable.times_asked(), 1);
     }
 
     #[test]
@@ -4284,14 +4287,18 @@ mod tests {
                 Ok(typed_into_its_tab(session))
             },
             |session, _| {
-                let deadline = Instant::now() + std::time::Duration::from_secs(10);
-                while session.session_id == "first"
-                    && !["ready second", "typed codex", "typed grok"]
-                        .iter()
-                        .all(|line| noted(line))
-                {
-                    assert!(Instant::now() < deadline, "{:?}", log.lock().unwrap());
-                    thread::sleep(std::time::Duration::from_millis(10));
+                if session.session_id == "first" {
+                    crate::waiting::until(
+                        "the rest to get ready",
+                        std::time::Duration::from_secs(10),
+                        || {
+                            ["ready second", "typed codex", "typed grok"]
+                                .iter()
+                                .all(|line| noted(line))
+                                .then_some(())
+                                .ok_or_else(|| format!("{:?}", log.lock().unwrap()))
+                        },
+                    );
                 }
                 note(format!("started {}", session.session_id));
                 Some(Ok(()))
@@ -4351,7 +4358,7 @@ mod tests {
         assert_eq!(typed[0].0, "silent");
         assert_eq!(typed[1].0, "next");
         assert!(typed[1].1.checked_sub(typed[0].1).unwrap() >= bound);
-        assert!(began.elapsed() < 2 * bound + std::time::Duration::from_secs(1));
+        assert!(silent.times_asked() <= 2 * most_asks_within(bound));
         assert!(reopened[0].1.is_err() && reopened[0].2.is_none());
         assert!(
             reopened[1..]
@@ -4530,16 +4537,34 @@ mod tests {
             false,
         )
         .unwrap();
-        let mut replacement = parked_codex(&folder, &interrupted.session_id);
+        let replacement = parked_codex(&folder, &interrupted.session_id);
         wait_for_restore_owner(&path, &interrupted.session_id, None).unwrap();
         let owned = sessions::read_sessions(&path).unwrap().remove(0);
         assert_eq!(owned.state, SessionState::Active);
-        assert_eq!(owned.pid, Some(i32::try_from(replacement.id()).unwrap()));
+        assert_eq!(owned.pid, Some(i32::try_from(replacement.0.id()).unwrap()));
         assert_eq!(owned.crashed_by, None);
         assert!(!owned.restore_prompt_taken);
         assert!(!folder.path().join("last.json").exists());
-        replacement.kill().unwrap();
-        replacement.wait().unwrap();
+    }
+
+    #[test]
+    fn a_wait_that_is_over_still_looks_for_the_restored_process_before_giving_up() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("sessions.json");
+        let mut interrupted = sample(crate::tool("codex"), &unique_sleep_seconds(5));
+        interrupted.mark_recoverable();
+        sessions::register(&path, interrupted.clone()).unwrap();
+        let wait = || {
+            wait_for_restore_owner_within(
+                std::time::Duration::ZERO,
+                &path,
+                &interrupted.session_id,
+                None,
+            )
+        };
+        assert!(wait().is_err());
+        let replacement = parked_codex(&folder, &interrupted.session_id);
+        assert_eq!(wait().unwrap(), i32::try_from(replacement.0.id()).unwrap());
     }
 
     #[test]

@@ -86,7 +86,6 @@ fn restore(cw: &Path, folder: &Path, limit: Duration) -> Result<(), Failure> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::time::Instant;
 
     fn stand_in(dir: &Path, script: &str) -> PathBuf {
         let cw = dir.join("cw");
@@ -127,13 +126,11 @@ esac"#,
     #[test]
     fn cw_running_out_of_time_is_tried_again_rather_than_given_up() {
         let dir = tempfile::tempdir().unwrap();
-        let cw = stand_in(dir.path(), "exec sleep 5");
-        let started = Instant::now();
+        let cw = stand_in(dir.path(), "exec sleep 600");
         assert_eq!(
             rebuild_within(&cw, &[dir.path().join("w")], Duration::from_millis(200)),
             Rebuild::Retry
         );
-        assert!(started.elapsed() < Duration::from_secs(4));
     }
 
     #[test]
@@ -141,16 +138,16 @@ esac"#,
         let dir = tempfile::tempdir().unwrap();
         let cw = stand_in(
             dir.path(),
-            r"head -c 1048576 /dev/zero | tr '\000' x >&2
+            r"head -c 131072 /dev/zero | tr '\000' x >&2
 printf 'workspace unavailable\n' >&2
 exit 1",
         );
         let Rebuild::NotRebuilt(refusals) =
-            rebuild_within(&cw, &[dir.path().join("w")], Duration::from_secs(3))
+            rebuild_within(&cw, &[dir.path().join("w")], REBUILD_LIMIT)
         else {
             panic!("cw did not return its refusal");
         };
-        assert!(refusals[0].ends_with(&format!("{}workspace unavailable", "x".repeat(1_048_576))));
+        assert!(refusals[0].ends_with(&format!("{}workspace unavailable", "x".repeat(131_072))));
     }
 
     #[test]

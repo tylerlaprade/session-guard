@@ -1,9 +1,10 @@
+mod waiting;
+
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 struct Fixture {
     home: tempfile::TempDir,
@@ -50,15 +51,9 @@ impl Fixture {
     }
 
     fn wait_for(&self, what: &str, mut ready: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !ready() {
-            assert!(
-                Instant::now() < deadline,
-                "waiting for {what}: {}",
-                self.log()
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+        waiting::until(what, Duration::from_secs(20), || {
+            ready().then_some(()).ok_or_else(|| self.log())
+        });
     }
 
     fn start_daemon(&mut self) {

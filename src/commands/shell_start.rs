@@ -135,11 +135,12 @@ mod tests {
         assert_ne!(before.c_lflag & libc::ICANON, 0);
         assert!(!input_waiting(fd).unwrap());
         master.write_all(b"unfinished input").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while !input_waiting(fd).unwrap() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        crate::waiting::until("the input", std::time::Duration::from_secs(1), || {
+            input_waiting(fd)
+                .unwrap()
+                .then_some(())
+                .ok_or_else(|| "none is waiting".to_string())
+        });
         let mut after = std::mem::MaybeUninit::<libc::termios>::uninit();
         assert_eq!(unsafe { libc::tcgetattr(fd, after.as_mut_ptr()) }, 0);
         let after = unsafe { after.assume_init() };

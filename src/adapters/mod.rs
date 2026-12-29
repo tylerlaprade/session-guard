@@ -286,19 +286,20 @@ mod tests {
         command
             .args([
                 "-c",
-                "printf ' '; head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2; printf '\\n'",
+                "printf ' '; head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2; printf '\\n'",
             ])
             .stderr(Stdio::piped());
         let output =
             run_capture_timeout(&mut command, "large output", Duration::from_secs(3)).unwrap();
-        assert_eq!(output.len(), 1_048_576);
+        assert_eq!(output.len(), 131_072);
         assert!(output.bytes().all(|byte| byte == 0));
     }
 
     #[test]
     fn capture_times_out_when_the_command_keeps_running() {
-        let mut command = Command::new("/bin/sleep");
-        command.arg("5");
+        let (input, _held_open) = std::io::pipe().unwrap();
+        let mut command = Command::new("/bin/cat");
+        command.stdin(input);
         let error =
             run_capture_timeout(&mut command, "running command", Duration::from_millis(100))
                 .unwrap_err();
@@ -308,7 +309,11 @@ mod tests {
     #[test]
     fn capture_times_out_when_a_descendant_keeps_the_pipes_open() {
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", "sleep 1 &"]).stderr(Stdio::piped());
+        let (input, _held_open) = std::io::pipe().unwrap();
+        command
+            .args(["-c", "exec 3<&0; cat <&3 &"])
+            .stdin(input)
+            .stderr(Stdio::piped());
         let error =
             run_capture_timeout(&mut command, "inherited pipes", Duration::from_millis(100))
                 .unwrap_err();

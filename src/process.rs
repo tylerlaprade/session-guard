@@ -1306,7 +1306,7 @@ mod tests {
         let own = i32::try_from(std::process::id()).unwrap();
         let descriptor = listener.as_raw_fd();
         let mut command = Command::new("/bin/sleep");
-        command.arg("29");
+        command.arg("3600");
         unsafe {
             command.pre_exec(move || {
                 if libc::fcntl(descriptor, libc::F_SETFD, 0) == -1 {
@@ -1315,12 +1315,11 @@ mod tests {
                 Ok(())
             });
         }
-        let mut child = command.spawn().unwrap();
-        let child_pid = i32::try_from(child.id()).unwrap();
+        let child = crate::parked::Parked(command.spawn().unwrap());
+        let child_pid = i32::try_from(child.0.id()).unwrap();
         assert_eq!(loopback_listener(port, &[own, own]), Some(own));
         assert_eq!(loopback_listener(port, &[own, child_pid]), None);
-        child.kill().unwrap();
-        child.wait().unwrap();
+        drop(child);
         assert_eq!(loopback_listener(port, &[own, child_pid]), Some(own));
     }
 
@@ -1418,16 +1417,24 @@ mod tests {
                 .unwrap()
         };
         let watch = ExitWatch::new().unwrap();
-        let exits = orphan("sleep 1; exit 3");
-        let killed = orphan("sleep 30");
+        let folder = tempfile::tempdir().unwrap();
+        let go = folder.path().join("go");
+        let exits = orphan(&format!(
+            "while [ -d '{}' ] && [ ! -e '{}' ]; do sleep 0.05; done; exit 3",
+            folder.path().display(),
+            go.display()
+        ));
+        let killed = orphan("exec sleep 600");
         assert_ne!(parent_pid(exits), Some(std::process::id() as i32));
         assert!(watch.watch(exits));
         assert!(watch.watch(killed));
+        std::fs::write(go, "").unwrap();
         assert_eq!(unsafe { libc::kill(killed, libc::SIGKILL) }, 0);
         let mut statuses = std::collections::HashMap::new();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while statuses.len() < 2 && std::time::Instant::now() < deadline {
-            statuses.extend(watch.exits(std::time::Duration::from_secs(1)));
+        for _ in 0..10 {
+            if statuses.len() < 2 {
+                statuses.extend(watch.exits(std::time::Duration::from_secs(1)));
+            }
         }
         assert_eq!(statuses[&exits].status.code(), Some(3));
         assert_eq!(statuses[&killed].status.signal(), Some(libc::SIGKILL));

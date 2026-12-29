@@ -1543,7 +1543,7 @@ mod tests {
             Some(crate::timestamps::rfc3339("2026-12-10T12:34:56.123456Z").unwrap());
         fs::write(&path, serde_json::to_vec(&supported).unwrap()).unwrap();
         let mut command = Command::new("/bin/sleep");
-        command.arg("30");
+        command.arg("600");
         let watcher =
             Watcher::start_at(TerminalKind::Rex, path.clone(), &launch_path, command).unwrap();
         let written = read_json::<Record>(&path).unwrap().unwrap();

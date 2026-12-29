@@ -10,6 +10,9 @@ mod harness;
 mod hooks;
 mod last_sessions;
 mod lockout;
+#[cfg(test)]
+#[path = "../tests/parked/mod.rs"]
+mod parked;
 mod paths;
 mod process;
 mod resume_model;
@@ -18,6 +21,9 @@ mod screen;
 mod sessions;
 mod timestamps;
 mod transcripts;
+#[cfg(test)]
+#[path = "../tests/waiting/mod.rs"]
+mod waiting;
 mod workspaces;
 
 use anyhow::Result;

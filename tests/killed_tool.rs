@@ -1,34 +1,21 @@
 mod common;
+mod parked;
+mod waiting;
 
+use parked::Parked;
 use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const FORGOTTEN: &str = "5b0c6b1e-0d7a-4c43-9d2e-6f1d2a3b4c5d";
 const CRASHED: &str = "8e2f4a10-3c6d-4b7e-a1f2-0d9c8b7a6e5f";
 
-struct Stopped(std::process::Child);
-
-impl Drop for Stopped {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 fn wait_for(what: &str, log: &dyn Fn() -> String, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !done() {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {what}: {}",
-            log()
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
+    waiting::until(what, Duration::from_secs(30), || {
+        done().then_some(()).ok_or_else(log)
+    });
 }
 
 fn register(root: &std::path::Path, session: &str, pid: u32) {
@@ -63,7 +50,7 @@ fn a_kill_9_reads_as_a_crash_unless_the_session_was_forgotten_first() {
     // reported here.
     fs::write(
         bin.join("log"),
-        "#!/bin/sh\n[ \"$1\" = stream ] && exec sleep 60\nexit 0\n",
+        "#!/bin/sh\n[ \"$1\" = stream ] && exec sleep 600\nexit 0\n",
     )
     .unwrap();
     fs::set_permissions(bin.join("log"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -81,7 +68,7 @@ fn a_kill_9_reads_as_a_crash_unless_the_session_was_forgotten_first() {
     let mut crashed = tool();
     register(root, FORGOTTEN, forgotten.id());
     register(root, CRASHED, crashed.id());
-    let _daemon = Stopped(
+    let _daemon = Parked(
         Command::new(env!("CARGO_BIN_EXE_session-guard"))
             .arg("daemon")
             .env("HOME", root)

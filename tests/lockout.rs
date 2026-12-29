@@ -1,5 +1,6 @@
 mod common;
 mod stand_in;
+mod waiting;
 
 use jiff::{SignedDuration as Age, Timestamp};
 use serde_json::{Value, json};
@@ -9,7 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // Stands in for `log`. The terminal was locked out before the first daemon
 // started, so the stored log shows that once; a later daemon knows it only
@@ -78,7 +79,7 @@ if [ "$1" = --bg ] && [ -e "$HOME/background-fails" ]; then
     exit 1
 fi
 if [ "$1" = --bg ]; then
-    sh -c 'sleep 60 & echo $! > "$HOME/session.pid"; wait' </dev/null >/dev/null 2>&1 &
+    sh -c 'sleep 600 & echo $! > "$HOME/session.pid"; wait' </dev/null >/dev/null 2>&1 &
     echo $! >> "$HOME/background.pids"
     while [ ! -s "$HOME/session.pid" ]; do sleep 0.01; done
     session=$(cat "$HOME/session.pid")
@@ -92,13 +93,15 @@ if [ "$1" = --bg ]; then
     exit 0
 fi
 "$TEST_BINARY" register --tool claude --session-id "$2" --pid $$ --directory "$PWD" </dev/null >/dev/null
-exec sleep 30
+echo $$ >> "$HOME/background.pids"
+exec sleep 600
 "#;
 
 // As Codex's SessionStart hook would, the stand-in registers itself.
 const CODEX: &str = r#"#!/bin/sh
 "$TEST_BINARY" register --tool codex --session-id "$2" --pid $$ --directory "$PWD" </dev/null >/dev/null
-exec sleep 30
+echo $$ >> "$HOME/background.pids"
+exec sleep 600
 "#;
 
 unsafe extern "C" {
@@ -183,8 +186,10 @@ impl Drop for Fixture {
                 unsafe {
                     libc::kill(if group { -pid } else { pid }, libc::SIGKILL);
                 }
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while alive(pid) && Instant::now() < deadline {
+                for _ in 0..250 {
+                    if !alive(pid) {
+                        break;
+                    }
                     thread::sleep(Duration::from_millis(20));
                 }
             }
@@ -386,15 +391,9 @@ impl Fixture {
     }
 
     fn wait_for(&self, what: &str, mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !condition() {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {what}: {}",
-                self.daemon_log()
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
+        waiting::until(what, Duration::from_secs(15), || {
+            condition().then_some(()).ok_or_else(|| self.daemon_log())
+        });
     }
 
     fn start_daemon(&mut self) {
@@ -795,14 +794,14 @@ fn a_restore_launches_the_terminal_alone_and_opens_tabs_once_screen_time_answers
     fixture.emit_launch("4", &requested());
     fixture.emit_launch("5", &requested());
     fixture.emit_launch("6", &answered());
-    thread::sleep(Duration::from_millis(1500));
-    assert!(deciding(&fixture.lockout()));
-    assert!(!fixture.root().join("launcher.pid").exists());
-    assert!(
+    fixture.wait_for("the startup pass to hold", || {
         fixture
             .daemon_log()
             .contains("Held 1 sessions: Screen Time has not answered for alacritty's launch yet.")
-    );
+    });
+    thread::sleep(Duration::from_millis(1500));
+    assert!(deciding(&fixture.lockout()));
+    assert!(!fixture.root().join("launcher.pid").exists());
 
     fixture.emit_launch("7", &answered());
     fixture.wait_for("the held restore", || {
@@ -1185,16 +1184,32 @@ fn an_agent_that_exits_takes_its_open_requests_with_it() {
             .and_then(|state| serde_json::from_slice::<Value>(&state).ok())
             .is_some_and(|state| state["seed"] != "Reading")
     });
+    let state_file = fixture.state_file();
+    let test_process = std::process::id();
     fixture.emit("1", &requested());
-    thread::sleep(Duration::from_millis(500));
+    fixture.emit(
+        "2",
+        &json!({"eventMessage": "LockoutUI changed state: disengaged", "processID": test_process}),
+    );
+    fixture.wait_for("the request to be counted", || {
+        serde_json::from_slice::<Value>(&fs::read(&state_file).unwrap()).unwrap()["reported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reported| reported["pid"] == test_process)
+    });
+    let state_written = || std::os::unix::fs::MetadataExt::ino(&fs::metadata(&state_file).unwrap());
+    let before_the_exit = state_written();
     fixture.stop_agent();
+    fixture.wait_for("the agent's exit to be noticed", || {
+        state_written() != before_the_exit
+    });
     fixture.start_agent();
-    thread::sleep(Duration::from_millis(1500));
 
     fixture.terminal = Some(stand_in::start(&fixture.stand_in_terminal));
-    fixture.emit("2", &checkin_line(fixture.terminal_pid()));
-    fixture.emit("3", &requested());
-    fixture.emit("4", &answered());
+    fixture.emit("3", &checkin_line(fixture.terminal_pid()));
+    fixture.emit("4", &requested());
+    fixture.emit("5", &answered());
     fixture.wait_for("the answer", || fixture.lockout().status.code() == Some(0));
     fixture.stop_daemon();
 }

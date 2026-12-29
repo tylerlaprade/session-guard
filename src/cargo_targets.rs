@@ -914,12 +914,12 @@ mod tests {
         let first: OwnedTargetMarker =
             serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2));
+        let used_again = Timestamp::now();
         register_owned_target(&base, &owner).unwrap();
         let second: OwnedTargetMarker =
             serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
 
         assert_eq!(first.created_at, second.created_at);
-        assert!(second.last_used_at >= first.last_used_at);
-        assert!(second.last_used_at - first.last_used_at < jiff::SignedDuration::from_secs(1));
+        assert!(second.last_used_at >= used_again && second.last_used_at <= Timestamp::now());
     }
 }
