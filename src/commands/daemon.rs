@@ -2084,7 +2084,18 @@ fn tab_after_sigkill(session: &SessionRecord, kind: Option<TerminalKind>) -> Res
     // Rex removes a window before ending its programs. A program that ignores
     // SIGHUP can then receive SIGKILL during the deliberate close.
     let still_open = match &session.terminal_tab {
-        Some(tab) if tab.terminal == TerminalKind::Rex => crate::adapters::rex::tab_is_placed(tab)?,
+        Some(tab) if tab.terminal == TerminalKind::Rex => {
+            match crate::adapters::rex::tab_is_placed(tab) {
+                Ok(placed) => placed,
+                Err(error) => {
+                    log_line(&format!(
+                        "could not check the tab of {}: {error:#}",
+                        session.session_id
+                    ))?;
+                    return Ok(CrashRecovery::TerminalReturn);
+                }
+            }
+        }
         _ => session_shell_is_alive(session, &processes),
     };
     Ok(if still_open {
@@ -2161,7 +2172,7 @@ fn reopen_killed_tool(pid: i32, started: Option<&str>, exit: process::ProcessExi
         }
         CrashRecovery::TerminalReturn => {
             return log_line(&format!(
-                "{} {} killed by signal {signal}: its terminal went down; waiting for its return",
+                "{} {} killed by signal {signal}: waiting for its terminal to return",
                 session.tool, session.session_id
             ));
         }
@@ -5459,6 +5470,49 @@ mod tests {
 
     fn instances(starts: &[jiff::Timestamp]) -> BTreeSet<jiff::Timestamp> {
         starts.iter().copied().collect()
+    }
+
+    #[test]
+    fn rex_restart_while_a_client_survives() {
+        let snapshot = |pid, second| {
+            ProcessSnapshot::from_listing(
+                &format!(
+                    "1 Wed Jul 2 09:00:00 2025 S ?? /Rex.app/Contents/MacOS/Rex\n\
+                          2 Wed Jul 2 09:00:02 2025 S ?? /old/Rex Server.app/Contents/MacOS/rex\n\
+                          {pid} Wed Jul 2 09:00:0{second} 2025 S ?? /v{pid}/Rex Server.app/Contents/MacOS/rex"
+                ),
+                |id| {
+                    Some(
+                        if id == 2 {
+                            ["rex", "forward", "new"]
+                        } else {
+                            ["rex", "server", "run"]
+                        }
+                        .map(String::from)
+                        .to_vec(),
+                    )
+                },
+            )
+        };
+        let rex = TerminalKind::Rex.usual_process_name();
+        let mut watch = TerminalWatch::default();
+        let before = snapshot(3, 1);
+        let after = snapshot(4, 4);
+        let now = "2025-07-02T09:00:04Z".parse().unwrap();
+        assert_eq!(
+            watch.relaunched(&before.instance_starts(rex), now, true),
+            None
+        );
+        assert_eq!(
+            watch.relaunched(&after.instance_starts(rex), now, true),
+            Some(now)
+        );
+        assert_eq!(after.instance_pid(rex), Some(4));
+        assert!(!after.instance_running_since(rex, Some("Wed Jul 2 09:00:03 2025")));
+        assert_eq!(
+            watch.relaunched(&after.instance_starts(rex), now, true),
+            None
+        );
     }
 
     #[test]

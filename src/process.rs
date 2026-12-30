@@ -533,6 +533,8 @@ fn normalize_identity(raw: &str) -> String {
 pub struct ProcessSnapshot {
     /// pid -> (start identity, lowercased command name)
     processes: std::collections::HashMap<i32, (String, String)>,
+    rex_servers: std::sync::OnceLock<Vec<i32>>,
+    arguments: fn(i32) -> Option<Vec<String>>,
     /// pid -> controlling terminal device, for processes that have one.
     ttys: std::collections::HashMap<i32, libc::dev_t>,
     /// Processes in their terminal's foreground process group.
@@ -552,10 +554,17 @@ impl ProcessSnapshot {
             anyhow::bail!("ps could not snapshot processes");
         }
 
+        Ok(Self::from_listing(
+            &String::from_utf8_lossy(&output.stdout),
+            process_arguments,
+        ))
+    }
+
+    pub(crate) fn from_listing(listing: &str, arguments: fn(i32) -> Option<Vec<String>>) -> Self {
         let mut processes = std::collections::HashMap::new();
         let mut ttys = std::collections::HashMap::new();
         let mut foreground = std::collections::HashSet::new();
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
+        for line in listing.lines() {
             let mut parts = line.split_whitespace();
             let Some(pid) = parts.next().and_then(|pid| pid.parse::<i32>().ok()) else {
                 continue;
@@ -584,11 +593,13 @@ impl ProcessSnapshot {
             processes.insert(pid, (start.join(" "), comm));
         }
 
-        Ok(Self {
+        Self {
             processes,
+            rex_servers: std::sync::OnceLock::new(),
+            arguments,
             ttys,
             foreground,
-        })
+        }
     }
 
     /// Whether the process is in its terminal's foreground: for a shell, that
@@ -640,6 +651,35 @@ impl ProcessSnapshot {
             .is_some_and(|(start, _)| start == expected_start)
     }
 
+    fn instances(&self, executable: &str) -> impl Iterator<Item = (i32, &str)> {
+        let servers = (executable == crate::TerminalKind::Rex.usual_process_name())
+            .then(|| self.rex_servers.get_or_init(|| self.rex_server_pids()));
+        self.processes
+            .iter()
+            .filter_map(move |(&pid, (start, comm))| {
+                let matched = match servers {
+                    Some(pids) => pids.contains(&pid),
+                    None => runs_executable(comm, executable),
+                };
+                matched.then_some((pid, start.as_str()))
+            })
+    }
+
+    fn rex_server_pids(&self) -> Vec<i32> {
+        let rex = crate::TerminalKind::Rex.usual_process_name();
+        self.processes
+            .iter()
+            .filter(|(_, (_, comm))| runs_executable(comm, rex))
+            .filter_map(|(&pid, _)| {
+                let args = (self.arguments)(pid)?;
+                let [_, command, action, ..] = args.as_slice() else {
+                    return None;
+                };
+                (command == "server" && action == "run").then_some(pid)
+            })
+            .collect()
+    }
+
     /// Whether a process running `executable` (final path component,
     /// lowercase) that started no later than `started_by` is still up. Tells a
     /// tab closed under a living terminal from a terminal that went down with
@@ -647,33 +687,27 @@ impl ProcessSnapshot {
     /// owned it. Without a comparable start, any instance counts.
     pub fn instance_running_since(&self, executable: &str, started_by: Option<&str>) -> bool {
         let deadline = started_by.and_then(parse_identity);
-        self.processes.values().any(|(start, comm)| {
-            runs_executable(comm, executable)
-                && match (deadline, parse_identity(start)) {
-                    (Some(deadline), Some(start)) => start <= deadline,
-                    _ => true,
-                }
-        })
+        self.instances(executable)
+            .any(|(_, start)| match (deadline, parse_identity(start)) {
+                (Some(deadline), Some(start)) => start <= deadline,
+                _ => true,
+            })
     }
 }
 
 impl ProcessSnapshot {
     /// The terminal instance of `executable`: its oldest running process.
     pub fn instance_pid(&self, executable: &str) -> Option<i32> {
-        self.processes
-            .iter()
-            .filter(|(_, (_, comm))| runs_executable(comm, executable))
-            .min_by_key(|(_, (start, _))| parse_identity(start))
-            .map(|(pid, _)| *pid)
+        self.instances(executable)
+            .min_by_key(|(_, start)| parse_identity(start))
+            .map(|(pid, _)| pid)
     }
 
     /// Start times of the running processes of `executable`. The oldest is the
     /// terminal instance itself, with its per-surface helpers being younger.
     pub fn instance_starts(&self, executable: &str) -> std::collections::BTreeSet<jiff::Timestamp> {
-        self.processes
-            .values()
-            .filter(|(_, comm)| runs_executable(comm, executable))
-            .filter_map(|(start, _)| parse_identity(start))
+        self.instances(executable)
+            .filter_map(|(_, start)| parse_identity(start))
             .collect()
     }
 }

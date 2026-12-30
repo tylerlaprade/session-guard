@@ -479,6 +479,8 @@ if args[:2] == ["server", "status"]:
 elif args == ["ls", "--json"]:
     print(json.dumps({"sessions": [{"session_id": "session:1"}]}))
 elif args[:3] == ["window", "ls", "-s"]:
+    if (home / "stopping").exists():
+        sys.exit(4)
     print(json.dumps({"active_window_id": None, "windows": [
         {"window_id": f"window:{block}", "focused_block_id": block, "layers": [{"blocks": [{"block_id": block}]}]}
         for block in blocks]}))
@@ -782,6 +784,44 @@ fn register_tool_in_shell(root: &std::path::Path, session: &str, tool: i32, shel
         .status()
         .unwrap();
     assert!(registered.success());
+}
+
+#[test]
+fn rex_stops_answering_before_its_process_exits() {
+    let session = stand_in::session_id();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let config = root.join(".config/session-guard");
+    let bin = root.join("bin");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir(&bin).unwrap();
+    fs::write(config.join("terminal"), "rex\n").unwrap();
+    fake_mac_tools(&bin);
+    fake_rex(&bin, &bin, &["block:original"]);
+    let terminal = stand_in::own_terminal(root);
+    let server = stand_in::start(&terminal);
+    let mut tab = Tab::open(&common::example("alacritty"), "block:original");
+    register_in_tab(root, &session, &tab);
+    let _daemon = Daemon {
+        terminal: Some(server),
+        child: spawn_daemon(root, &bin, &session),
+        launcher_pid: root.join("launcher.pid"),
+    };
+    let log = || fs::read_to_string(config.join("daemon.log")).unwrap_or_default();
+    wait_until("the daemon to watch the tool", &log, &|| {
+        log().contains("watching 1 live tools for a kill")
+    });
+    fs::write(root.join("stopping"), "").unwrap();
+    tab.signal_tool(libc::SIGKILL);
+    tab.close();
+    wait_until("the daemon to record the kill", &log, &|| {
+        log().contains("killed by signal 9")
+    });
+    assert!(log().contains("could not check the tab"), "{}", log());
+    let records: Value =
+        serde_json::from_slice(&fs::read(config.join("active-sessions.json")).unwrap()).unwrap();
+    assert_eq!(records[0]["restore_pending"], true, "{}", log());
+    assert!(records[0]["crashed_by"].is_null());
 }
 
 #[test]
