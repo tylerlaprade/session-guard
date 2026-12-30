@@ -50,7 +50,7 @@ fn fake_mac_tools(bin: &std::path::Path) {
 import os, pathlib, subprocess, sys
 script = sys.argv[sys.argv.index("-e") + 1]
 if "display notification" in " ".join(sys.argv):
-    pass
+    pathlib.Path(os.environ["HOME"], "notice").write_text(sys.argv[-1])
 elif "is running" in script:
     print("true")
 elif "working directory of focused terminal" in script:
@@ -407,6 +407,7 @@ fn a_session_already_running_is_owned_and_a_restore_that_never_came_up_is_report
             Err(log)
         }
     });
+    assert!(read(&home.join("notice")).contains("Could not resume a session"));
     assert!(
         log.contains(&format!(
             "already running, so owned rather than reopened: codex {running}"
@@ -1220,8 +1221,10 @@ fn rex_types_each_failed_restore_once_more_after_all_the_others() {
         ShellTab::open(home, blocks[0]),
         ShellTab::open(home, blocks[1]),
     ];
+    fs::write(home.join(".config/session-guard/log-only"), "").unwrap();
     let _daemon = restoring.daemon(fails_once, None);
     restoring.wait_for("failed to restore ");
+    assert!(!home.join("notice").exists());
 
     restoring.assert_logged_in_order(&[
         format!("the restore typed for claude {fails_once} did not come up: restored tab"),

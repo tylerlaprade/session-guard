@@ -18,7 +18,7 @@ impl Fixture {
         let directory = tempfile::tempdir().unwrap();
         let bin = directory.path().join("bin");
         fs::create_dir(&bin).unwrap();
-        for name in ["muse", "agy", "rex"] {
+        for name in ["muse", "agy", "rex", "osascript"] {
             let path = bin.join(name);
             fs::write(&path, "#!/bin/sh\nprintf '{}\\n'\n").unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -236,4 +236,29 @@ fn a_same_path_process_with_the_old_heartbeat_cannot_publish_new_hooks() {
             .join(".config/muse/settings.json")
             .exists()
     );
+}
+
+#[test]
+fn unchanged_install_keeps_the_loaded_agent_and_plist() {
+    let fixture = Fixture::new();
+    let root = fixture.directory.path();
+    fs::write(root.join("loaded"), "awaiting spawn").unwrap();
+    let install = |args: &[&str]| {
+        let result = fixture.command().args(args).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    install(&["install-hooks"]);
+    let pid = fixture.wait_pid(None);
+    let plist = root.join("Library/LaunchAgents/com.tylerlaprade.session-guard.plist");
+    let modified = fs::metadata(&plist).unwrap().modified().unwrap();
+    fs::remove_file(root.join("unloaded")).unwrap();
+    install(&["install", "--terminal", "rex"]);
+    install(&["install-hooks"]);
+    assert!(!root.join("unloaded").exists());
+    assert_eq!(fs::metadata(plist).unwrap().modified().unwrap(), modified);
+    assert_eq!(fixture.wait_pid(None), pid);
 }

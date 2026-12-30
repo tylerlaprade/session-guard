@@ -47,6 +47,11 @@ right session. The selected terminal is stored in
 `~/.config/session-guard/terminal`. If you run a build of it under another
 process name, put that name in `~/.config/session-guard/terminal-process`.
 
+If a session fails to resume, session-guard names it in a macOS notification
+and records the error in `~/.config/session-guard/daemon.log`. To keep only
+the log on an unattended Mac, run `touch ~/.config/session-guard/log-only`.
+Remove that file to turn notifications back on.
+
 ## Recovery Model
 
 Native command hooks provide session identity through JSON
@@ -667,8 +672,7 @@ lacks, no tab is in view. Its resume is typed alone, and the rest follow
 once it has started, in the order the sidebar shows them: the Rex sessions
 from the top, each one's tabs in theirs. Rex reruns its trusted commands
 together on its own, so this order governs only the resumes session-guard
-types. If any session fails to resume, a macOS notification names it; a
-restore that works shows itself in the tabs it fills.
+types.
 
 Claude Code asks its terminal once, as it starts, whether it takes status
 reports (OSC 7501), and gives up for good when the answer is about two seconds

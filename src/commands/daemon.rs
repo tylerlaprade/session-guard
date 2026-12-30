@@ -1363,7 +1363,9 @@ fn display_name(session: &SessionRecord) -> String {
 /// A restore that worked shows itself in the tabs it fills, but one that failed
 /// leaves a tab that looks lost, so only failures are announced.
 fn announce_failures(summary: &RestoreSummary) {
-    if summary.failed_names.is_empty() {
+    if summary.failed_names.is_empty()
+        || paths::config_dir().is_ok_and(|dir| dir.join("log-only").is_file())
+    {
         return;
     }
     let message = format!(
@@ -3061,9 +3063,21 @@ struct DaemonHeartbeat {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ReaderIdentity {
+    #[serde(default)]
+    executable: Option<(u64, u64, i64, i64)>,
     pid: i32,
     started_at: String,
     harnesses: Vec<String>,
+}
+
+fn executable_identity() -> Result<(u64, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    static IDENTITY: std::sync::OnceLock<(u64, u64, i64, i64)> = std::sync::OnceLock::new();
+    if let Some(identity) = IDENTITY.get() {
+        return Ok(*identity);
+    }
+    let file = fs::metadata(std::env::current_exe()?)?;
+    Ok(*IDENTITY.get_or_init(|| (file.dev(), file.ino(), file.mtime(), file.mtime_nsec())))
 }
 
 impl ReaderIdentity {
@@ -3072,6 +3086,7 @@ impl ReaderIdentity {
         Ok(Self {
             pid,
             started_at: process::process_start_identity(pid)?,
+            executable: Some(executable_identity()?),
             harnesses: Tool::all().map(|tool| tool.spec().id.to_string()).collect(),
         })
     }
@@ -3080,6 +3095,9 @@ impl ReaderIdentity {
         let harnesses: Vec<_> = Tool::all().map(|tool| tool.spec().id.to_string()).collect();
         pid == Some(self.pid)
             && !previous.contains(&(self.pid, self.started_at.clone()))
+            && self
+                .executable
+                .is_some_and(|identity| executable_identity().ok() == Some(identity))
             && self.harnesses == harnesses
             && process::process_identity_status(self.pid, &self.started_at)
                 == process::ProcessIdentityStatus::Alive
@@ -5221,6 +5239,11 @@ mod tests {
         assert!(reader.is_ready(Some(reader.pid), &[]));
         assert!(!reader.is_ready(Some(reader.pid), &[(reader.pid, reader.started_at.clone())]));
         assert!(!reader.is_ready(None, &[]));
+        let executable = reader.executable.take();
+        assert!(!reader.is_ready(Some(reader.pid), &[]));
+        reader.executable = Some((0, 0, 0, 0));
+        assert!(!reader.is_ready(Some(reader.pid), &[]));
+        reader.executable = executable;
         reader.harnesses.pop();
         assert!(!reader.is_ready(Some(reader.pid), &[]));
         reader.harnesses = Tool::all().map(|tool| tool.spec().id.to_string()).collect();

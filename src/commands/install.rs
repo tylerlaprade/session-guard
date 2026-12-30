@@ -19,18 +19,28 @@ pub fn run(terminal: TerminalKind) -> Result<()> {
 
 pub(crate) fn run_with_readers(terminal: TerminalKind, readers: &[(i32, String)]) -> Result<()> {
     ensure_terminal_available(terminal)?;
-    stop_previous_daemon(readers)?;
-
-    let config_dir = paths::config_dir()?;
-    fs::create_dir_all(&config_dir)
-        .with_context(|| format!("failed to create {}", config_dir.display()))?;
-    fs::write(paths::terminal_file()?, format!("{}\n", terminal.as_str()))
-        .context("failed to write terminal choice")?;
-    sessions_store_init()?;
-
-    write_launch_agent()?;
-    load_launch_agent(&paths::launch_agent_plist()?)?;
-    wait_for_current_daemon(readers)?;
+    let plist = paths::launch_agent_plist()?;
+    let contents = launch_agent_plist(&std::env::current_exe()?, &paths::daemon_log()?);
+    let unchanged = fs::read(&plist).is_ok_and(|bytes| bytes == contents.as_bytes());
+    let keep_reader = unchanged
+        && readers.len() == 1
+        && commands::daemon::configured_terminal().ok() == Some(terminal)
+        && launch_agent_loaded()?
+        && commands::daemon::reader_is_ready(&[])?;
+    if !keep_reader {
+        stop_previous_daemon(readers)?;
+        let config_dir = paths::config_dir()?;
+        fs::create_dir_all(&config_dir)
+            .with_context(|| format!("failed to create {}", config_dir.display()))?;
+        fs::write(paths::terminal_file()?, format!("{}\n", terminal.as_str()))
+            .context("failed to write terminal choice")?;
+        sessions_store_init()?;
+        if !unchanged {
+            write_launch_agent(&plist, &contents)?;
+        }
+        load_launch_agent(&plist)?;
+        wait_for_current_daemon(readers)?;
+    }
     let hook_report = commands::install_hooks::install_all()?;
 
     println!("session-guard installed");
@@ -75,18 +85,14 @@ fn app_exists(name: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn write_launch_agent() -> Result<()> {
-    let plist = paths::launch_agent_plist()?;
+fn write_launch_agent(plist: &Path, contents: &str) -> Result<()> {
     if let Some(parent) = plist.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
 
-    let executable = std::env::current_exe().context("failed to locate current executable")?;
-    let log_path = paths::daemon_log()?;
-    let contents = launch_agent_plist(&executable, &log_path);
-    fs::write(&plist, contents).with_context(|| format!("failed to write {}", plist.display()))?;
-    fs::set_permissions(&plist, fs::Permissions::from_mode(0o644))
+    fs::write(plist, contents).with_context(|| format!("failed to write {}", plist.display()))?;
+    fs::set_permissions(plist, fs::Permissions::from_mode(0o644))
         .with_context(|| format!("failed to set permissions on {}", plist.display()))?;
     Ok(())
 }

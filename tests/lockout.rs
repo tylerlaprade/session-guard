@@ -244,6 +244,12 @@ impl Fixture {
         fs::create_dir(&bin).unwrap();
         for (name, contents) in [
             ("log", log),
+            (
+                "osascript",
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/applescript"
+"#,
+            ),
             ("alacritty", ALACRITTY),
             ("claude", CLAUDE),
             ("codex", CODEX),

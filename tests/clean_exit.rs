@@ -14,8 +14,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/usr/bin/false", home.path().join("osascript")).unwrap();
         Self {
-            home: tempfile::tempdir().unwrap(),
+            home,
             daemon: None,
             tools: Vec::new(),
         }
@@ -31,7 +33,13 @@ impl Fixture {
             .env("HOME", self.home.path())
             .env("CLAUDE_CONFIG_DIR", self.home.path().join(".claude"))
             .env("CODEX_HOME", self.home.path().join(".codex"))
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env(
+                "PATH",
+                format!(
+                    "{}:/usr/bin:/bin:/usr/sbin:/sbin",
+                    self.home.path().display()
+                ),
+            )
             .env_remove("REX_BLOCK")
             .env_remove("REX_SESSION")
             .env_remove("REX_SERVER")
