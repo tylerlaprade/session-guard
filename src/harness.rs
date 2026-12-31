@@ -362,7 +362,7 @@ pub static HARNESSES: &[Harness] = &[
             root: &["projects"],
             session_id_from_path: |path| Some(path.file_stem()?.to_str()?.to_string()),
             metadata: None,
-            accept: None,
+            accept: Some(crate::transcripts::claude_has_terminal_frontend),
         },
         integration: Integration::JsonSettings {
             namespace: None,

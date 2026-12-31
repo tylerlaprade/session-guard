@@ -233,7 +233,10 @@ pub(crate) fn read_grok_summary(path: &Path) -> Result<Option<SessionMetadata>> 
     // Grok subagent sessions are children of a primary session, never tabs of
     // their own. (Live subagents never register either: Grok fires separate
     // SubagentStart/SubagentStop events that session-guard does not hook.)
-    if value.get("session_kind").and_then(Value::as_str) == Some("subagent") {
+    if matches!(
+        value.get("session_kind").and_then(Value::as_str),
+        Some("subagent" | "headless")
+    ) {
         return Ok(None);
     }
 
@@ -453,6 +456,22 @@ pub(crate) fn read_muse_metadata(path: &Path) -> Result<Option<SessionMetadata>>
         }
     }
     Ok(None)
+}
+
+pub(crate) fn claude_has_terminal_frontend(path: &Path, session_id: &str) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter(|line| line.contains("\"entrypoint\""))
+        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+        .any(|entry| {
+            entry["entrypoint"] == "cli"
+                && entry["isSidechain"] != true
+                && entry["sessionId"] == session_id
+        })
 }
 
 pub(crate) fn muse_has_terminal_frontend(path: &Path, session_id: &str) -> bool {
@@ -827,6 +846,77 @@ mod tests {
             &dir.path().join("missing.jsonl"),
             "a"
         ));
+    }
+
+    #[test]
+    fn a_new_install_offers_only_claude_sessions_opened_in_a_terminal() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("-tmp-project");
+        let line = |id: &str, entrypoint: &str, sidechain: bool| {
+            serde_json::json!({
+                "type": "user", "sessionId": id, "cwd": "/tmp/project",
+                "entrypoint": entrypoint, "isSidechain": sidechain,
+                "message": {"role": "user", "content": "\"entrypoint\":\"cli\""}
+            })
+            .to_string()
+        };
+        let resumed = [
+            line("resumed", "sdk-cli", false),
+            line("resumed", "cli", false),
+        ];
+        for (path, contents) in [
+            ("typed.jsonl", line("typed", "cli", false)),
+            ("resumed.jsonl", resumed.join("\n")),
+            ("scripted.jsonl", line("scripted", "sdk-cli", false)),
+            ("sdk.jsonl", line("sdk", "sdk-ts", false)),
+            ("typed/subagents/agent-a1.jsonl", line("typed", "cli", true)),
+        ] {
+            let path = project.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+
+        let claude = crate::tool("claude");
+        let Discovery::Jsonl {
+            session_id_from_path,
+            accept,
+            ..
+        } = &claude.spec().discovery
+        else {
+            panic!("Claude Code keeps its sessions in jsonl files");
+        };
+        let mut sessions = Vec::new();
+        discover_jsonl(
+            root.path(),
+            claude,
+            *session_id_from_path,
+            *accept,
+            &mut sessions,
+        );
+
+        let mut offered: Vec<_> = sessions
+            .iter()
+            .map(|session| session.session_id.as_str())
+            .collect();
+        offered.sort_unstable();
+        assert_eq!(offered, ["resumed", "typed"]);
+    }
+
+    #[test]
+    fn grok_headless_summary_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summary.json");
+        fs::write(
+            &path,
+            r#"{
+              "info": {"id": "abc", "cwd": "/tmp/project"},
+              "session_kind": "headless",
+              "updated_at": "2026-07-10T00:02:58.951370Z"
+            }"#,
+        )
+        .unwrap();
+
+        assert!(read_grok_summary(&path).unwrap().is_none());
     }
 
     #[test]
