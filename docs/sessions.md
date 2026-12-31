@@ -66,7 +66,7 @@ kill -9 12345
 
 If a session doesn't start within 15 seconds in Ghostty or Rex, session-guard types its resume command once more after the other sessions have opened. It skips the second try if you've typed in that tab or closed it.
 
-A session that still fails stays saved, and a notification names it. Run `session-guard restore` to try again. If the agent was killed and its tab stayed open, you may get no notification, and `status` marks the session as `recoverable`. Resume it yourself with the agent's own command, or use `session-guard restore --all`. Then check `~/.config/session-guard/daemon.log`, because the background program does the work and writes the result there. Running `restore` usually doesn't tell the agent to continue, so check whether it was in the middle of something.
+A session that still fails stays saved, and a notification names it. Run `session-guard restore` to try again. If the agent was killed and its tab stayed open, `status` marks the session as `recoverable`. Resume it yourself with the agent's own command, or use `session-guard restore --all`. Then check `~/.config/session-guard/daemon.log`, because the background program does the work and writes the result there. Running `restore` usually doesn't tell the agent to continue, so check whether it was in the middle of something.
 
 If macOS blocked session-guard from controlling Ghostty, iTerm2 or Terminal, it can't open tabs there. Allow it in System Settings, under Privacy & Security > Automation.
 

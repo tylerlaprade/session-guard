@@ -1363,19 +1363,21 @@ fn display_name(session: &SessionRecord) -> String {
 /// A restore that worked shows itself in the tabs it fills, but one that failed
 /// leaves a tab that looks lost, so only failures are announced.
 fn announce_failures(summary: &RestoreSummary) {
-    if summary.failed_names.is_empty()
-        || paths::config_dir().is_ok_and(|dir| dir.join("log-only").is_file())
-    {
+    announce_not_resumed(&summary.failed_names);
+}
+
+fn announce_not_resumed(names: &[String]) {
+    if names.is_empty() || paths::config_dir().is_ok_and(|dir| dir.join("log-only").is_file()) {
         return;
     }
     let message = format!(
         "Could not resume {}: {}",
-        if summary.failed_names.len() == 1 {
+        if names.len() == 1 {
             "a session"
         } else {
             "sessions"
         },
-        summary.failed_names.join(", ")
+        names.join(", ")
     );
     let _ = std::process::Command::new("osascript")
         .args([
@@ -2230,12 +2232,16 @@ fn reopen_killed_tool(pid: i32, started: Option<&str>, exit: process::ProcessExi
         &retyped,
         Retype::Unavailable | Retype::OwnerPending | Retype::TabClosed
     ) {
-        sessions::with_sessions_mut(&path, |records| {
+        let kept = sessions::with_sessions_mut(&path, |records| {
+            let mut kept = false;
             for record in records {
-                keep_unconfirmed_restore(record, &session);
+                kept |= keep_unconfirmed_restore(record, &session);
             }
-            Ok(())
+            Ok(kept)
         })?;
+        if kept && retyped != Retype::TabClosed {
+            announce_not_resumed(&[display_name(&session)]);
+        }
     }
     log_line(&format!(
         "{} {} killed by signal {signal}: {}",
@@ -2767,6 +2773,7 @@ fn reopen_in_living_tabs(processes: &ProcessSnapshot) -> Result<Vec<SessionRecor
     let mut takes_tabs: HashMap<TerminalKind, bool> = HashMap::new();
     let mut reopened = Vec::new();
     let mut released = Vec::new();
+    let mut failed = HashSet::new();
     let mut did_not_come_up = Vec::new();
     for session in crashed {
         let Some(kind) = terminal_of(&session, configured) else {
@@ -2807,7 +2814,11 @@ fn reopen_in_living_tabs(processes: &ProcessSnapshot) -> Result<Vec<SessionRecor
         match retyped {
             Retype::Reopened => reopened.push(session),
             Retype::OwnerPending => did_not_come_up.push((kind, session, typed)),
-            Retype::Unavailable | Retype::TabClosed => released.push(session),
+            Retype::Unavailable => {
+                failed.insert(session.session_id.clone());
+                released.push(session);
+            }
+            Retype::TabClosed => released.push(session),
             Retype::Retry(error) => log_line(&format!(
                 "could not type the restore into the tab it crashed in, trying again: {} {}: {error}",
                 session.tool, session.session_id
@@ -2818,23 +2829,28 @@ fn reopen_in_living_tabs(processes: &ProcessSnapshot) -> Result<Vec<SessionRecor
         if retype_crashed_again(&path, adapter_for(kind).as_ref(), &session, &typed)? {
             reopened.push(session);
         } else {
+            failed.insert(session.session_id.clone());
             released.push(session);
         }
     }
     if !released.is_empty() {
         let current = ProcessSnapshot::capture()?;
-        sessions::with_sessions_mut(&path, |sessions| {
+        let not_resumed = sessions::with_sessions_mut(&path, |sessions| {
+            let mut not_resumed = Vec::new();
             for session in sessions.iter_mut() {
                 if let Some(previous) = released
                     .iter()
                     .find(|previous| previous.session_id == session.session_id)
                     && crashed_in_living_tab(session, &current, now)
+                    && keep_unconfirmed_restore(session, previous)
+                    && failed.contains(&session.session_id)
                 {
-                    keep_unconfirmed_restore(session, previous);
+                    not_resumed.push(display_name(session));
                 }
             }
-            Ok(())
+            Ok(not_resumed)
         })?;
+        announce_not_resumed(&not_resumed);
     }
     Ok(reopened)
 }

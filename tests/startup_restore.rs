@@ -1446,10 +1446,14 @@ fn a_tab_closed_since_is_not_typed_into_again() {
     );
 }
 
-fn a_crashed_tool_is_typed_back_twice(killed_before_the_daemon_starts: bool, result: &str) {
+fn after_a_crash(
+    claude: &str,
+    killed_before_the_daemon_starts: bool,
+    check: impl FnOnce(&Restoring, &str),
+) {
     let session = stand_in::session_id();
     let session = session.as_str();
-    let restoring = Restoring::into("rex", FAILS_ONCE);
+    let restoring = Restoring::into("rex", claude);
     let home = restoring.home();
     fake_rex(
         &home.join("bin"),
@@ -1482,16 +1486,59 @@ fn a_crashed_tool_is_typed_back_twice(killed_before_the_daemon_starts: bool, res
         restoring.wait_for("watching 1 live tools for a kill");
         kill();
     }
-    restoring.wait_for(&result.replace("SESSION", session));
-    restoring.assert_logged_in_order(&[
-        format!("the restore typed for claude {session} did not come up: restored tab"),
-        format!("typing the restore for claude {session} again"),
-        format!("the second restore typed for claude {session} came up"),
-    ]);
-    let typed = restoring.typed();
-    assert_eq!(typed.len(), 2, "{typed:?}");
-    assert_eq!(typed[0], typed[1]);
-    assert_eq!(restoring.times_started(session), 1);
+    check(&restoring, session);
+}
+
+fn a_crashed_tool_is_typed_back_twice(killed_before_the_daemon_starts: bool, result: &str) {
+    after_a_crash(
+        FAILS_ONCE,
+        killed_before_the_daemon_starts,
+        |restoring, session| {
+            restoring.wait_for(&result.replace("SESSION", session));
+            restoring.assert_logged_in_order(&[
+                format!("the restore typed for claude {session} did not come up: restored tab"),
+                format!("typing the restore for claude {session} again"),
+                format!("the second restore typed for claude {session} came up"),
+            ]);
+            let typed = restoring.typed();
+            assert_eq!(typed.len(), 2, "{typed:?}");
+            assert_eq!(typed[0], typed[1]);
+            assert_eq!(restoring.times_started(session), 1);
+            assert!(!restoring.home().join("notice").exists());
+        },
+    );
+}
+
+fn a_crashed_tool_that_never_comes_back_is_announced(killed_before_the_daemon_starts: bool) {
+    after_a_crash(
+        "exit 127",
+        killed_before_the_daemon_starts,
+        |restoring, session| {
+            let notice = restoring.home().join("notice");
+            wait_until("the notification", &|| restoring.log(), &|| {
+                notice.exists() && !read(&notice).is_empty()
+            });
+            assert!(
+                read(&notice).starts_with("Could not resume a session: "),
+                "{}",
+                read(&notice)
+            );
+            assert_eq!(restoring.typed().len(), 2);
+            let record = restoring.record(session);
+            assert_eq!(record["state"], "recoverable");
+            assert_ne!(record["restore_pending"], true);
+        },
+    );
+}
+
+#[test]
+fn a_killed_tool_that_never_comes_back_is_announced() {
+    a_crashed_tool_that_never_comes_back_is_announced(false);
+}
+
+#[test]
+fn a_crash_found_later_that_never_comes_back_is_announced() {
+    a_crashed_tool_that_never_comes_back_is_announced(true);
 }
 
 #[test]
