@@ -1,0 +1,63 @@
+#!/bin/bash
+set -euo pipefail
+
+label=com.tylerlaprade.session-guard
+uid=$(id -u)
+job=gui/$uid/$label
+plist=$HOME/Library/LaunchAgents/$label.plist
+state=$HOME/.config/session-guard
+settings=$HOME/.claude/settings.json
+pid=""
+
+fail() {
+  echo "$1" >&2
+  launchctl print "$job" >&2 || true
+  cat "$state/daemon.log" >&2 || true
+  exit 1
+}
+
+wait_for_new_daemon() {
+  local previous=$pid job_state status
+  for _ in {1..60}; do
+    sleep 1
+    job_state=$(launchctl print "$job" 2>/dev/null || true)
+    pid=$(sed -nE 's/^[[:space:]]*pid = ([0-9]+)$/\1/p' <<<"$job_state")
+    [[ -n $pid && $pid != "$previous" ]] || continue
+    status=$(session-guard status)
+    [[ $status == *Daemon:*running* ]] && return
+  done
+  fail "session-guard did not start"
+}
+
+mkdir -p "$HOME/.local/bin"
+printf '#!/bin/sh\n' >"$HOME/.local/bin/claude"
+chmod +x "$HOME/.local/bin/claude"
+export PATH=$HOME/.local/bin:$PATH
+binary=$(command -v session-guard)
+
+echo "--- session-guard install"
+TERM=xterm-256color TERM_PROGRAM=Apple_Terminal session-guard install
+grep -qx terminal "$state/terminal" || fail "it chose the wrong terminal"
+grep -qF "<string>$binary</string>" "$plist" || fail "the LaunchAgent does not run $binary"
+grep -qF "session-guard register" "$settings" || fail "Claude Code got no hooks"
+grep -q Cellar "$plist" "$settings" && fail "an upgrade would delete the program these name"
+wait_for_new_daemon
+
+echo "--- It starts again after a crash"
+kill -9 "$pid"
+wait_for_new_daemon
+
+echo "--- It starts again after an upgrade"
+program=$(readlink -f "$binary")
+cp "$program" "$program.new"
+codesign --force --sign - "$program.new"
+mv -f "$program.new" "$program"
+kill -9 "$pid"
+wait_for_new_daemon
+
+echo "--- session-guard uninstall"
+session-guard uninstall
+[[ ! -e $plist ]] || fail "uninstall left the LaunchAgent"
+launchctl print "$job" >/dev/null 2>&1 && fail "uninstall left the daemon running"
+grep -q session-guard "$settings" && fail "uninstall left hooks"
+echo "Installed, restarted, upgraded and uninstalled"

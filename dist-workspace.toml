@@ -1,0 +1,13 @@
+[workspace]
+members = ["cargo:."]
+
+[dist]
+cargo-dist-version = "0.34.0"
+ci = "github"
+installers = ["homebrew"]
+tap = "tylerlaprade/homebrew-tap"
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+pr-run-mode = "plan"
+install-path = "CARGO_HOME"
+install-updater = false
+github-attestations = true

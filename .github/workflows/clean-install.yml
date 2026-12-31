@@ -1,0 +1,29 @@
+name: Clean install
+
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: Where to install session-guard from
+        type: choice
+        options: [homebrew, source]
+        default: homebrew
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v7
+      - name: Install from Homebrew
+        if: ${{ inputs.from == 'homebrew' }}
+        run: brew install tylerlaprade/tap/session-guard
+      - name: Install from this commit
+        if: ${{ inputs.from == 'source' }}
+        run: cargo install --path .
+      - name: Set it up, crash it, upgrade it and uninstall it
+        run: .github/clean-install
