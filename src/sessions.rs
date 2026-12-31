@@ -476,6 +476,27 @@ pub fn register(path: &Path, record: SessionRecord) -> Result<()> {
     register_event(path, record, None)
 }
 
+fn moved_by_claudes_cd(previous: &SessionRecord, record: &SessionRecord) -> Option<PathBuf> {
+    let project = |record: &SessionRecord| {
+        let transcript = record.transcript_path.as_deref()?;
+        Some(transcript.parent()?.file_name()?.to_str()?.to_owned())
+    };
+    let named_for_directory: String = record
+        .directory
+        .to_str()?
+        .chars()
+        .map(|letter| {
+            if letter.is_ascii_alphanumeric() {
+                letter
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let now = project(record)?;
+    (now == named_for_directory && now != project(previous)?).then(|| record.directory.clone())
+}
+
 pub(crate) fn register_event(
     path: &Path,
     mut record: SessionRecord,
@@ -529,7 +550,8 @@ pub(crate) fn register_event(
                 record.tab_in_view = previous.tab_in_view;
             }
             if record.launched_in.is_none() {
-                record.launched_in.clone_from(&previous.launched_in);
+                record.launched_in =
+                    moved_by_claudes_cd(previous, &record).or_else(|| previous.launched_in.clone());
             }
             record.attach_after_lockout = previous.attach_after_lockout;
             record.attach_keeps_selection = previous.attach_keeps_selection;
@@ -1173,6 +1195,41 @@ mod tests {
         let stored = read_sessions(&path).unwrap();
         assert_eq!(stored[0].directory, PathBuf::from("/code/app/deeper"));
         assert_eq!(stored[0].launched_in, Some(PathBuf::from("/code/app")));
+    }
+
+    #[test]
+    fn a_session_moved_by_claudes_cd_restores_in_its_new_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("active-sessions.json");
+        let at = |directory: &str, project: &str| {
+            SessionRecord::new(
+                crate::tool("claude"),
+                "abc".to_string(),
+                None,
+                None,
+                PathBuf::from(directory),
+                Some(PathBuf::from(format!(
+                    "/home/.claude/projects/{project}/abc.jsonl"
+                ))),
+                None,
+                None,
+            )
+        };
+        let launched_in = || read_sessions(&path).unwrap()[0].launched_in.clone();
+        register(
+            &path,
+            SessionRecord {
+                launched_in: Some(PathBuf::from("/code/lead")),
+                ..at("/code/lead", "-code")
+            },
+        )
+        .unwrap();
+        register(&path, at("/code", "-code")).unwrap();
+        assert_eq!(launched_in(), Some(PathBuf::from("/code/lead")));
+        register(&path, at("/code/go2rust/a.b", "-code-go2rust-a-b")).unwrap();
+        assert_eq!(launched_in(), Some(PathBuf::from("/code/go2rust/a.b")));
+        register(&path, at("/code/go2rust", "-code-go2rust-a-b")).unwrap();
+        assert_eq!(launched_in(), Some(PathBuf::from("/code/go2rust/a.b")));
     }
 
     #[test]
