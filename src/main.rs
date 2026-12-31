@@ -147,6 +147,21 @@ pub enum TerminalKind {
 
 impl TerminalKind {
     #[must_use]
+    pub fn from_environment(term: Option<&str>, program: Option<&str>) -> Option<Self> {
+        match (term, program) {
+            (Some("xterm-ghostty"), _) => Some(Self::Ghostty),
+            (Some("xterm-kitty"), _) => Some(Self::Kitty),
+            (Some("alacritty" | "alacritty-direct"), _) => Some(Self::Alacritty),
+            (_, Some("ghostty")) => Some(Self::Ghostty),
+            (_, Some("iTerm.app")) => Some(Self::Iterm2),
+            (_, Some("Apple_Terminal")) => Some(Self::Terminal),
+            (_, Some("WezTerm")) => Some(Self::Wezterm),
+            (_, Some("rex")) => Some(Self::Rex),
+            (_, Some(_) | None) => None,
+        }
+    }
+
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ghostty => "ghostty",
@@ -338,8 +353,12 @@ enum Command {
         command: Vec<OsString>,
     },
     Install {
-        #[arg(long, value_enum)]
-        terminal: TerminalKind,
+        #[arg(
+            long,
+            value_enum,
+            help = "The terminal to reopen sessions in, when it isn't the one you chose before or the one you're in"
+        )]
+        terminal: Option<TerminalKind>,
     },
     #[command(hide = true)]
     InstallHooks,
@@ -453,6 +472,33 @@ mod tests {
 
     fn exited_with(code: i32) -> ExitStatus {
         ExitStatus::from_raw(code << 8)
+    }
+
+    #[test]
+    fn the_terminal_is_read_from_the_shell_it_runs_in() {
+        for (term, program, terminal) in [
+            ("xterm-ghostty", "ghostty", Some(TerminalKind::Ghostty)),
+            ("xterm-256color", "ghostty", Some(TerminalKind::Ghostty)),
+            ("xterm-256color", "iTerm.app", Some(TerminalKind::Iterm2)),
+            (
+                "xterm-256color",
+                "Apple_Terminal",
+                Some(TerminalKind::Terminal),
+            ),
+            ("xterm-256color", "WezTerm", Some(TerminalKind::Wezterm)),
+            ("xterm-256color", "rex", Some(TerminalKind::Rex)),
+            ("xterm-kitty", "ghostty", Some(TerminalKind::Kitty)),
+            ("alacritty", "Apple_Terminal", Some(TerminalKind::Alacritty)),
+            ("tmux-256color", "tmux", None),
+            ("xterm-256color", "vscode", None),
+        ] {
+            assert_eq!(
+                TerminalKind::from_environment(Some(term), Some(program)),
+                terminal,
+                "{term} {program}"
+            );
+        }
+        assert_eq!(TerminalKind::from_environment(None, None), None);
     }
 
     #[test]

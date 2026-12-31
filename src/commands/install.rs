@@ -13,7 +13,18 @@ use std::time::Duration;
 const DAEMON_LOOKS: u32 = 200;
 const DAEMON_LOOK_INTERVAL: Duration = Duration::from_millis(50);
 
-pub fn run(terminal: TerminalKind) -> Result<()> {
+pub fn run(terminal: Option<TerminalKind>) -> Result<()> {
+    let terminal = terminal
+        .or_else(|| commands::daemon::configured_terminal().ok())
+        .or_else(|| {
+            TerminalKind::from_environment(
+                std::env::var("TERM").ok().as_deref(),
+                std::env::var("TERM_PROGRAM").ok().as_deref(),
+            )
+        })
+        .context(
+            "could not tell which terminal you use; name it, as in: session-guard install --terminal ghostty",
+        )?;
     run_with_readers(terminal, &running_readers()?)
 }
 

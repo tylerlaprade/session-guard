@@ -17,7 +17,7 @@ session-guard has two parts. Hooks in each agent record its sessions. A backgrou
 
 The installer follows `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME` and `OPENCODE_CONFIG_DIR` if you set them, and `XDG_CONFIG_HOME` for Muse Code. The daemon doesn't see variables you set in your shell, so it looks for old conversations in the default folders.
 
-The hooks point at the `session-guard` program that installed them. If you move that program, run `session-guard install --terminal <name>` again.
+The hooks point at the `session-guard` program that installed them. If you move that program, run `session-guard install` again.
 
 Editors have no hooks, so the daemon looks for them once a minute.
 
@@ -25,7 +25,7 @@ Editors have no hooks, so the daemon looks for them once a minute.
 
 The daemon is a LaunchAgent at `~/Library/LaunchAgents/com.tylerlaprade.session-guard.plist`. It starts when you log in, and macOS restarts it if it stops. Each time it starts, it updates the hooks that are already installed. If that changes Codex's hooks, Codex asks you to approve them again, and they don't run until you do.
 
-If you build session-guard from a checkout, run `session-guard install --terminal <name>` after each build. Don't restart the daemon with `launchctl kickstart -k`, because macOS can refuse to start the new build.
+If you build session-guard from a checkout, run `session-guard install` after each build. Don't restart the daemon with `launchctl kickstart -k`, because macOS can refuse to start the new build.
 
 ## How it tells a crash from a normal exit
 

@@ -262,3 +262,40 @@ fn unchanged_install_keeps_the_loaded_agent_and_plist() {
     assert_eq!(fs::metadata(plist).unwrap().modified().unwrap(), modified);
     assert_eq!(fixture.wait_pid(None), pid);
 }
+
+#[test]
+fn install_keeps_the_chosen_terminal_and_otherwise_reads_it_from_the_shell() {
+    let fixture = Fixture::new();
+    let root = fixture.directory.path();
+    let chosen = root.join(".config/session-guard/terminal");
+    let install = |program: &str| {
+        fixture
+            .command()
+            .arg("install")
+            .env("TERM", "xterm-256color")
+            .env("TERM_PROGRAM", program)
+            .output()
+            .unwrap()
+    };
+    fs::remove_file(&chosen).unwrap();
+    fs::write(root.join("unloaded"), "nothing was loaded").unwrap();
+
+    let unknown = install("tmux");
+    assert!(!unknown.status.success());
+    let refusal = String::from_utf8_lossy(&unknown.stderr);
+    assert!(
+        refusal.contains("session-guard install --terminal"),
+        "{refusal}"
+    );
+    assert!(!chosen.exists());
+
+    for program in ["rex", "Apple_Terminal"] {
+        let result = install(program);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read_to_string(&chosen).unwrap(), "rex\n");
+    }
+}
