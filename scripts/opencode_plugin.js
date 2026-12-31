@@ -1,20 +1,25 @@
 // Installed by `session-guard install`; removed by `session-guard uninstall`.
 // Do not edit: session-guard rewrites this file when its contents change.
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import process from "node:process";
 import { createEffect, createRoot } from "solid-js";
 
 const SESSION_GUARD = "@SESSION_GUARD@";
 
-function sessionGuard(args, input) {
-  return new Promise((resolve) => {
-    const child = spawn(SESSION_GUARD, args, {
-      stdio: [input === undefined ? "ignore" : "pipe", "ignore", "ignore"],
-    });
-    child.on("error", resolve);
-    child.on("close", resolve);
-    child.stdin?.end(input);
+async function sessionGuard(args, input) {
+  const child = spawn(SESSION_GUARD, args, {
+    stdio: [input === undefined ? "ignore" : "pipe", "ignore", "ignore"],
   });
+  child.stdin?.end(input);
+  const [code, signal] = await once(child, "close");
+  if (code !== 0) {
+    throw new Error(`session-guard ${args[0]} exited with ${signal ?? code}`);
+  }
+}
+
+function reportFailure(error) {
+  process.emitWarning(error);
 }
 
 // The TUI runs in the tab while sessions live on a shared background server,
@@ -60,13 +65,13 @@ export default {
         for (const sessionId of shown) {
           if (!registered.has(sessionId)) {
             registered.add(sessionId);
-            register(sessionId);
+            register(sessionId).catch(reportFailure);
           }
         }
         for (const sessionId of registered) {
           if (!shown.has(sessionId)) {
             registered.delete(sessionId);
-            deregister(sessionId);
+            deregister(sessionId).catch(reportFailure);
           }
         }
       });
@@ -76,7 +81,7 @@ export default {
     // A finished turn refreshes the record, like the other tools' Stop hook.
     const stopRefreshing = data.on("session.idle", (event) => {
       if (registered.has(event.data.sessionID)) {
-        register(event.data.sessionID);
+        register(event.data.sessionID).catch(reportFailure);
       }
     });
 
