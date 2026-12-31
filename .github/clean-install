@@ -39,7 +39,7 @@ echo "--- session-guard install"
 TERM=xterm-256color TERM_PROGRAM=Apple_Terminal session-guard install
 grep -qx terminal "$state/terminal" || fail "it chose the wrong terminal"
 grep -qF "<string>$binary</string>" "$plist" || fail "the LaunchAgent does not run $binary"
-grep -qF "session-guard register" "$settings" || fail "Claude Code got no hooks"
+grep -qF "register --tool claude" "$settings" || fail "Claude Code got no hooks"
 grep -q Cellar "$plist" "$settings" && fail "an upgrade would delete the program these name"
 wait_for_new_daemon
 
